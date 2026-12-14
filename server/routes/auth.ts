@@ -101,27 +101,40 @@ router.get("/me", async (req: AuthRequest, res: Response) => {
     }
 
     // Only return active users in the same company who have completed signup
-    const allUsers = req.user.companyId
-      ? await (prisma.user as any).findMany({
-          where: {
-            companyId: req.user.companyId,
-            isSignupCompleted: true,
-            deletedAt: null,
-          },
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-            department: true,
-            avatarUrl: true,
-          },
-          orderBy: { name: "asc" },
-        })
-      : [];
+    const [allUsers, pushSubscriptionCount] = await Promise.all([
+      req.user.companyId
+        ? (prisma.user as any).findMany({
+            where: {
+              companyId: req.user.companyId,
+              isSignupCompleted: true,
+              deletedAt: null,
+            },
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+              department: true,
+              avatarUrl: true,
+            },
+            orderBy: { name: "asc" },
+          })
+        : Promise.resolve([]),
+      !req.user.isSuperAdmin && req.user.companyId
+        ? prisma.pushSubscription.count({
+            where: {
+              companyId: req.user.companyId,
+              userId: req.user.id,
+            },
+          })
+        : Promise.resolve(0),
+    ]);
 
     res.json({
-      currentUser: req.user,
+      currentUser: {
+        ...req.user,
+        desktopPushEnabled: pushSubscriptionCount > 0,
+      },
       isSuperAdmin: req.user.isSuperAdmin,
       companyId: req.user.companyId,
       company: req.user.company,
