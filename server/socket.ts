@@ -1,11 +1,26 @@
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import type { Server as HTTPServer } from 'http';
 import { prisma } from '../lib/prisma.js';
-import { canAccessProjectChat } from './routes/chat.js';
+import {
+  canAccessProjectChat,
+  emitReceiptUpdateToConversation,
+  getConversationParticipantIds,
+  markAllUndeliveredForUser,
+  upsertDeliveryWatermark,
+} from './routes/chat.js';
 import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sessionToken.js';
 import { isAllowedOrigin } from './utils/origins.js';
 
 let io: SocketIOServer | null = null;
+
+// Ephemeral in-memory map: socket.id -> Map<conversationId, { projectId }>
+const activeTypingBySocket = new Map<string, Map<string, { projectId: string }>>();
+
+export function isUserOnline(userId: string): boolean {
+  if (!io || !userId) return false;
+  const room = io.sockets.adapter.rooms.get(`user:${userId}`);
+  return Boolean(room && room.size > 0);
+}
 
 // Helper to verify a signed session token and attach the active user to the socket
 async function authenticateSocketToken(socket: Socket, token: string | null | undefined): Promise<boolean> {
@@ -21,7 +36,7 @@ async function authenticateSocketToken(socket: Socket, token: string | null | un
         deletedAt: null,
         isSignupCompleted: true,
       },
-      select: { id: true, name: true, email: true, role: true },
+      select: { id: true, name: true, email: true, role: true, companyId: true },
     });
 
     if (user) {
@@ -84,9 +99,82 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
   io.on('connection', (socket: Socket) => {
     // Join authenticated user's private room for direct notifications
     const authenticatedUserId = socket.data?.userId as string | undefined;
+    const authenticatedUser = socket.data?.user as
+      | { id: string; name: string; role: string; companyId?: number | null }
+      | undefined;
+
     if (authenticatedUserId) {
       socket.join(`user:${authenticatedUserId}`);
+      if (authenticatedUser?.companyId) {
+        void markAllUndeliveredForUser(authenticatedUserId, authenticatedUser.companyId);
+      }
     }
+
+    const resolveAuthorizedConversation = async (conversationId?: string) => {
+      if (!conversationId || typeof conversationId !== 'string' || !authenticatedUser?.id || !authenticatedUser.companyId) {
+        return null;
+      }
+      const conv = await prisma.chatConversation.findFirst({
+        where: { id: conversationId, project: { companyId: authenticatedUser.companyId } },
+        select: { id: true, projectId: true, type: true, user1Id: true, user2Id: true },
+      });
+      if (!conv) return null;
+
+      if (conv.type === 'DIRECT') {
+        if (conv.user1Id !== authenticatedUser.id && conv.user2Id !== authenticatedUser.id) {
+          return null;
+        }
+      } else {
+        const hasAccess = await canAccessProjectChat(
+          authenticatedUser.id,
+          authenticatedUser.role,
+          conv.projectId,
+          authenticatedUser.companyId
+        );
+        if (!hasAccess) return null;
+      }
+
+      const participantIds = await getConversationParticipantIds(conv, authenticatedUser.companyId);
+      const otherParticipantIds = participantIds.filter((id) => id !== authenticatedUser.id);
+      return { conv, otherParticipantIds };
+    };
+
+    const handleTypingEvent = async (conversationId: string | undefined, isTyping: boolean) => {
+      try {
+        if (!authenticatedUser?.id || !conversationId) return;
+        const resolved = await resolveAuthorizedConversation(conversationId);
+        if (!resolved) return;
+
+        const { conv, otherParticipantIds } = resolved;
+        let socketMap = activeTypingBySocket.get(socket.id);
+        if (isTyping) {
+          if (!socketMap) {
+            socketMap = new Map();
+            activeTypingBySocket.set(socket.id, socketMap);
+          }
+          socketMap.set(conv.id, { projectId: conv.projectId });
+        } else if (socketMap) {
+          socketMap.delete(conv.id);
+          if (socketMap.size === 0) {
+            activeTypingBySocket.delete(socket.id);
+          }
+        }
+
+        const updatePayload = {
+          conversationId: conv.id,
+          projectId: conv.projectId,
+          userId: authenticatedUser.id,
+          userName: authenticatedUser.name || 'Team Member',
+          isTyping,
+        };
+
+        for (const recipientId of otherParticipantIds) {
+          emitToUser(recipientId, 'chat:typing:update', updatePayload);
+        }
+      } catch (err) {
+        console.error('[Socket] Typing event error:', err);
+      }
+    };
 
     // Join Project Room with membership check (uses socket.data.userId exclusively)
     socket.on('join:project', async (data: string | { projectId: string }, callback?: (res: any) => void) => {
@@ -131,47 +219,92 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
       }
     });
 
-    // Typing Indicators (supports group and private direct messages)
-    socket.on('typing:start', (payload: { projectId?: string; conversationId?: string; recipientId?: string; userName?: string }) => {
-      const userId = socket.data?.userId as string | undefined;
-      if (!userId || !payload || typeof payload !== 'object') return;
+    // Ephemeral WhatsApp-style Typing Indicators (Direct + Group)
+    socket.on('chat:typing:start', (payload: { conversationId?: string }) => {
+      void handleTypingEvent(payload?.conversationId, true);
+    });
 
-      const { projectId, conversationId, recipientId } = payload;
-      if (projectId !== undefined && typeof projectId !== 'string') return;
-      if (conversationId !== undefined && typeof conversationId !== 'string') return;
-      if (recipientId !== undefined && typeof recipientId !== 'string') return;
+    socket.on('chat:typing:stop', (payload: { conversationId?: string }) => {
+      void handleTypingEvent(payload?.conversationId, false);
+    });
 
-      if (!projectId || !socket.rooms.has(`project:${projectId}`)) return;
+    // Backward-compatible aliases
+    socket.on('typing:start', (payload: { conversationId?: string }) => {
+      void handleTypingEvent(payload?.conversationId, true);
+    });
 
-      const senderName = socket.data?.user?.name || (typeof payload.userName === 'string' ? payload.userName : 'Someone');
-      if (recipientId) {
-        emitToUser(recipientId, 'chat:typing', { projectId, conversationId, userName: senderName, isTyping: true });
-      } else {
-        socket.to(`project:${projectId}`).emit('chat:typing', { projectId, conversationId, userName: senderName, isTyping: true });
+    socket.on('typing:stop', (payload: { conversationId?: string }) => {
+      void handleTypingEvent(payload?.conversationId, false);
+    });
+
+    // Delivery acknowledgment from recipient socket
+    socket.on('chat:message:delivered', async (payload: { conversationId?: string }) => {
+      try {
+        if (!authenticatedUser?.id || !payload?.conversationId) return;
+        const resolved = await resolveAuthorizedConversation(payload.conversationId);
+        if (!resolved) return;
+
+        const now = await upsertDeliveryWatermark({
+          projectId: resolved.conv.projectId,
+          conversationId: resolved.conv.id,
+          userId: authenticatedUser.id,
+        });
+
+        emitReceiptUpdateToConversation({
+          conversation: resolved.conv,
+          userId: authenticatedUser.id,
+          deliveredAt: now,
+        });
+      } catch (err) {
+        console.error('[Socket] chat:message:delivered error:', err);
       }
     });
 
-    socket.on('typing:stop', (payload: { projectId?: string; conversationId?: string; recipientId?: string; userName?: string }) => {
-      const userId = socket.data?.userId as string | undefined;
-      if (!userId || !payload || typeof payload !== 'object') return;
+    // Read receipt from recipient socket
+    socket.on('chat:messages:read', async (payload: { conversationId?: string }) => {
+      try {
+        if (!authenticatedUser?.id || !payload?.conversationId) return;
+        const resolved = await resolveAuthorizedConversation(payload.conversationId);
+        if (!resolved) return;
 
-      const { projectId, conversationId, recipientId } = payload;
-      if (projectId !== undefined && typeof projectId !== 'string') return;
-      if (conversationId !== undefined && typeof conversationId !== 'string') return;
-      if (recipientId !== undefined && typeof recipientId !== 'string') return;
+        const now = new Date();
+        await prisma.chatReadState.upsert({
+          where: {
+            projectId_userId_conversationId: {
+              projectId: resolved.conv.projectId,
+              userId: authenticatedUser.id,
+              conversationId: resolved.conv.id,
+            },
+          },
+          update: { lastDeliveredAt: now, lastReadAt: now },
+          create: {
+            projectId: resolved.conv.projectId,
+            userId: authenticatedUser.id,
+            conversationId: resolved.conv.id,
+            lastDeliveredAt: now,
+            lastReadAt: now,
+          },
+        });
 
-      if (!projectId || !socket.rooms.has(`project:${projectId}`)) return;
-
-      const senderName = socket.data?.user?.name || (typeof payload.userName === 'string' ? payload.userName : 'Someone');
-      if (recipientId) {
-        emitToUser(recipientId, 'chat:typing', { projectId, conversationId, userName: senderName, isTyping: false });
-      } else {
-        socket.to(`project:${projectId}`).emit('chat:typing', { projectId, conversationId, userName: senderName, isTyping: false });
+        emitReceiptUpdateToConversation({
+          conversation: resolved.conv,
+          userId: authenticatedUser.id,
+          deliveredAt: now,
+          readAt: now,
+        });
+      } catch (err) {
+        console.error('[Socket] chat:messages:read error:', err);
       }
     });
 
     socket.on('disconnect', () => {
-      // Clean up
+      const tracked = activeTypingBySocket.get(socket.id);
+      if (tracked && tracked.size > 0) {
+        for (const [convId] of tracked.entries()) {
+          void handleTypingEvent(convId, false);
+        }
+      }
+      activeTypingBySocket.delete(socket.id);
     });
   });
 
