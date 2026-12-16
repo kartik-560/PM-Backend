@@ -12,6 +12,7 @@ import {
 import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sessionToken.js';
 import { isAllowedOrigin } from './utils/origins.js';
 import { buildTenantChannelName, deriveAgoraUid } from './utils/agoraCalls.js';
+import { sendPushToUser } from './services/pushService.js';
 
 let io: SocketIOServer | null = null;
 
@@ -424,12 +425,17 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
               return;
             }
             if (!isUserOnline(targetId)) {
-              socket.emit('call:unavailable', {
-                conversationId: conv.id,
-                message: 'User is currently offline.',
+              const pushSubCount = await prisma.pushSubscription.count({
+                where: { companyId: authenticatedUser.companyId, userId: targetId },
               });
-              callback?.({ error: 'User is currently offline.', offline: true });
-              return;
+              if (pushSubCount === 0) {
+                socket.emit('call:unavailable', {
+                  conversationId: conv.id,
+                  message: 'User is currently offline.',
+                });
+                callback?.({ error: 'User is currently offline.', offline: true });
+                return;
+              }
             }
           } else if (otherParticipantIds.length === 0) {
             socket.emit('call:unavailable', {
@@ -473,7 +479,7 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             createdAt: Date.now(),
           };
 
-          // Auto-timeout unanswered calls after 35 seconds to prevent zombie ringing
+          // Auto-timeout unanswered calls after 50 seconds to allow cold-booted PWAs to connect
           session.timeoutHandle = setTimeout(() => {
             const live = activeCalls.get(callId);
             if (!live) return;
@@ -487,7 +493,7 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
                 });
               }
             }
-          }, 35_000);
+          }, 50_000);
 
           activeCalls.set(callId, session);
           busyUsers.set(authenticatedUser.id, callId);
@@ -520,6 +526,33 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
               channelName,
               caller: { id: callerInfo.id, name: callerInfo.name },
               groupName,
+            });
+
+            void sendPushToUser({
+              companyId: authenticatedUser.companyId,
+              userId: targetId,
+              title:
+                callType === 'group'
+                  ? `Incoming Group Call (${groupName || 'Chat'})`
+                  : `Incoming Call from ${callerInfo.name}`,
+              body:
+                callType === 'group'
+                  ? `${callerInfo.name} started a voice call`
+                  : 'Tap to answer voice call',
+              url: `/?incomingCallId=${callId}`,
+              tag: `call-${callId}`,
+              ttlSeconds: 50,
+              urgency: 'high',
+              data: {
+                type: 'INCOMING_CALL',
+                callId,
+                conversationId: conv.id,
+                projectId: conv.projectId,
+                callType,
+                callerId: callerInfo.id,
+                callerName: callerInfo.name,
+                groupName: groupName || null,
+              },
             });
           }
         } catch (err) {

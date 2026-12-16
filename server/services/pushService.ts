@@ -1,32 +1,47 @@
 import webpush from 'web-push';
 import { prisma } from '../../lib/prisma.js';
 
-const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY?.trim() || '';
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY?.trim() || '';
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT?.trim() || 'mailto:notifications@example.com';
-
+let configuredVapidKey = '';
 let vapidEnabled = false;
 let warnedMissingVapid = false;
 
-if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
-  try {
-    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
-    vapidEnabled = true;
-  } catch (err) {
-    console.warn('[Push] Invalid VAPID configuration — Web Push disabled:', err);
+function ensureVapidConfigured(): { enabled: boolean; publicKey: string | null } {
+  const publicKey = process.env.VAPID_PUBLIC_KEY?.trim() || '';
+  const privateKey = process.env.VAPID_PRIVATE_KEY?.trim() || '';
+  const subject = process.env.VAPID_SUBJECT?.trim() || 'mailto:notifications@example.com';
+
+  if (!publicKey || !privateKey || publicKey.includes('placeholder') || privateKey.includes('placeholder')) {
+    if (!warnedMissingVapid) {
+      warnedMissingVapid = true;
+      console.warn('[Push] VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY not configured — Web Push notifications disabled.');
+    }
     vapidEnabled = false;
+    configuredVapidKey = '';
+    return { enabled: false, publicKey: null };
   }
-} else if (!warnedMissingVapid) {
-  warnedMissingVapid = true;
-  console.warn('[Push] VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY not configured — Web Push notifications disabled.');
+
+  if (!vapidEnabled || configuredVapidKey !== publicKey) {
+    try {
+      webpush.setVapidDetails(subject, publicKey, privateKey);
+      vapidEnabled = true;
+      configuredVapidKey = publicKey;
+    } catch (err) {
+      console.warn('[Push] Invalid VAPID configuration — Web Push disabled:', err);
+      vapidEnabled = false;
+      configuredVapidKey = '';
+      return { enabled: false, publicKey: null };
+    }
+  }
+
+  return { enabled: true, publicKey };
 }
 
 export function isPushEnabled(): boolean {
-  return vapidEnabled;
+  return ensureVapidConfigured().enabled;
 }
 
 export function getVapidPublicKey(): string | null {
-  return vapidEnabled ? VAPID_PUBLIC_KEY : null;
+  return ensureVapidConfigured().publicKey;
 }
 
 export interface SendPushParams {
@@ -36,13 +51,15 @@ export interface SendPushParams {
   body: string;
   url?: string;
   tag?: string;
+  ttlSeconds?: number;
+  urgency?: 'very-low' | 'low' | 'normal' | 'high';
   data?: Record<string, unknown>;
 }
 
 export async function sendPushToUser(
   params: SendPushParams
 ): Promise<{ sent: number; removed: number }> {
-  if (!vapidEnabled) {
+  if (!ensureVapidConfigured().enabled) {
     return { sent: 0, removed: 0 };
   }
 
@@ -75,7 +92,7 @@ export async function sendPushToUser(
     let sent = 0;
     let removed = 0;
 
-    await Promise.all(
+    await Promise.allSettled(
       subscriptions.map(async (sub) => {
         try {
           await webpush.sendNotification(
@@ -87,7 +104,10 @@ export async function sendPushToUser(
               },
             },
             payload,
-            { TTL: 86400 }
+            {
+              TTL: params.ttlSeconds ?? 86400,
+              ...(params.urgency ? { urgency: params.urgency } : {}),
+            }
           );
           sent += 1;
         } catch (err: any) {
