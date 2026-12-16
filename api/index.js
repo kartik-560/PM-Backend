@@ -37,7 +37,9 @@ var init_prisma = __esm({
 // server/services/authorizationService.ts
 var authorizationService_exports = {};
 __export(authorizationService_exports, {
+  buildTaskVisibilityWhere: () => buildTaskVisibilityWhere,
   canAccessBudget: () => canAccessBudget,
+  canAccessPrivateTask: () => canAccessPrivateTask,
   canAddProjectMember: () => canAddProjectMember,
   canAssignProjectTasks: () => canAssignProjectTasks,
   canDecideLeaveRequest: () => canDecideLeaveRequest,
@@ -248,10 +250,32 @@ function canManageCompanyCalendar(ctx, user) {
 function canAccessBudget(ctx, user) {
   return ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2 || Boolean(user?.bypassPermissions) || Boolean(user?.permissions?.includes("view_budget"));
 }
+function buildTaskVisibilityWhere(companyId, userId) {
+  return {
+    companyId,
+    OR: [
+      { isPrivate: false },
+      { isPrivate: true, createdById: userId }
+    ]
+  };
+}
+function canAccessPrivateTask(task, userId) {
+  if (!task.isPrivate) return true;
+  return Boolean(task.createdById && task.createdById === userId);
+}
 function canViewTask(ctx, task) {
+  if (task.isPrivate) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
   if (ctx.isExecutive) return true;
   const projectId = task.phase?.projectId;
-  if (!projectId || !ctx.authorizedProjectIds.includes(projectId)) {
+  if (!projectId) {
+    if (ctx.bypassPermissions || ctx.roleRank <= 2) return true;
+    if (task.createdById === ctx.userId || task.assigneeId === ctx.userId) return true;
+    if (task.assigneeId && ctx.allSubordinateIds.includes(task.assigneeId)) return true;
+    return false;
+  }
+  if (!ctx.authorizedProjectIds.includes(projectId)) {
     return false;
   }
   if (task.phase?.project?.ownerId === ctx.userId) return true;
@@ -260,17 +284,27 @@ function canViewTask(ctx, task) {
   return true;
 }
 function canUpdateTask(ctx, task) {
+  if (task.isPrivate) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
   if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
   if (task.assigneeId === ctx.userId) return true;
+  if (!task.phase?.projectId && task.createdById === ctx.userId) return true;
   if (task.phase?.project?.ownerId === ctx.userId) return true;
-  if (task.assigneeId && ctx.allSubordinateIds.includes(task.assigneeId) && task.phase?.projectId && ctx.authorizedProjectIds.includes(task.phase.projectId)) {
+  if (task.assigneeId && ctx.allSubordinateIds.includes(task.assigneeId) && (!task.phase?.projectId || ctx.authorizedProjectIds.includes(task.phase.projectId))) {
     return true;
   }
   return false;
 }
 function canDeleteTask(ctx, task) {
+  if (task.isPrivate) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
   if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
-  return task.phase?.project?.ownerId === ctx.userId;
+  if (!task.phase?.project) {
+    return Boolean(task.createdById && task.createdById === ctx.userId);
+  }
+  return task.phase.project.ownerId === ctx.userId;
 }
 function canManageIssue(ctx, issue) {
   if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
@@ -614,7 +648,7 @@ var init_authorizationService = __esm({
 import dotenv2 from "dotenv";
 import path6 from "path";
 import express from "express";
-import crypto4 from "crypto";
+import crypto7 from "crypto";
 import http from "http";
 import cors from "cors";
 import helmet from "helmet";
@@ -657,7 +691,9 @@ function parsePermissionMap(raw) {
     return {};
   }
   const result = {};
-  for (const [key, value] of Object.entries(parsed)) {
+  for (const [key, value] of Object.entries(
+    parsed
+  )) {
     if (typeof value === "boolean") {
       result[key] = value;
     }
@@ -669,35 +705,53 @@ function isUnrestrictedUser(user) {
 }
 var CANONICAL_PERMISSIONS = [
   {
+    key: "add_project",
+    name: "Add Project",
+    description: "Can create new projects in the workspace"
+  },
+  {
+    key: "add_user",
+    name: "Add User / Pre-Register",
+    description: "Can pre-register and manage workspace users"
+  },
+  {
     key: "add_project_member",
     name: "Add Project Members",
     description: "Can add active users to projects they belong to"
   }
 ];
-var canonicalPermissionsSynced = false;
-async function ensureCanonicalPermissions() {
-  if (canonicalPermissionsSynced) return;
+var INTERNAL_ASSET_CONFIG_KEYS = ["letter_signature_key", "letter_stamp_key"];
+var syncedCompanyPermissions = /* @__PURE__ */ new Set();
+async function ensureCompanyCanonicalPermissions(companyId, dbClient = prisma) {
+  if (!companyId) return;
+  if (dbClient === prisma && syncedCompanyPermissions.has(companyId)) return;
   try {
     for (const perm of CANONICAL_PERMISSIONS) {
-      const existing = await prisma.configuration.findFirst({
-        where: { companyId: null, key: perm.key },
-        select: { id: true }
+      await dbClient.configuration.upsert({
+        where: { companyId_key: { companyId, key: perm.key } },
+        update: {},
+        create: { companyId, key: perm.key, name: perm.name }
       });
-      if (!existing) {
-        await prisma.configuration.create({
-          data: { companyId: null, key: perm.key, name: perm.name }
-        });
-      }
     }
-    canonicalPermissionsSynced = true;
+    if (dbClient === prisma) {
+      syncedCompanyPermissions.add(companyId);
+    }
   } catch (err) {
-    console.warn("[PermissionService] Failed to ensure canonical permissions:", err);
+    console.warn(
+      "[PermissionService] Failed to ensure canonical permissions for company:",
+      companyId,
+      err
+    );
   }
 }
 async function getConfigurations(companyId) {
-  await ensureCanonicalPermissions();
+  if (!companyId) return [];
+  await ensureCompanyCanonicalPermissions(companyId);
   return prisma.configuration.findMany({
-    where: companyId ? { OR: [{ companyId: null }, { companyId }] } : { companyId: null },
+    where: {
+      companyId,
+      key: { notIn: INTERNAL_ASSET_CONFIG_KEYS }
+    },
     orderBy: { createdAt: "asc" },
     select: {
       id: true,
@@ -709,14 +763,20 @@ async function getConfigurations(companyId) {
 }
 async function createConfiguration(actor, data, companyId) {
   if (!isUnrestrictedUser(actor)) {
-    throw new PermissionServiceError(403, "Restricted to top-level executive role");
+    throw new PermissionServiceError(
+      403,
+      "Restricted to top-level executive role"
+    );
   }
   if (!companyId) {
     throw new PermissionServiceError(400, "Company context is required");
   }
   const name = String(data?.name || "").trim();
   if (!name || name.length > 100) {
-    throw new PermissionServiceError(400, "Configuration name is required (max 100 characters)");
+    throw new PermissionServiceError(
+      400,
+      "Configuration name is required (max 100 characters)"
+    );
   }
   const rawKey = String(data?.key || "").trim().toLowerCase();
   const keyRegex = /^[a-z][a-z0-9_]{1,63}$/;
@@ -728,8 +788,8 @@ async function createConfiguration(actor, data, companyId) {
   }
   const existing = await prisma.configuration.findFirst({
     where: {
-      key: rawKey,
-      OR: [{ companyId: null }, { companyId }]
+      companyId,
+      key: rawKey
     }
   });
   if (existing) {
@@ -752,21 +812,31 @@ async function createConfiguration(actor, data, companyId) {
 }
 async function getUserPermissionKeys(userId) {
   if (!userId) return [];
-  await ensureCanonicalPermissions();
-  const [permissionRow, configRows] = await Promise.all([
+  const [userRow, permissionRow] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { companyId: true }
+    }),
     prisma.permission.findUnique({
       where: { userId },
       select: { permissions: true }
-    }),
-    prisma.configuration.findMany({
-      where: { companyId: null },
-      select: { key: true }
     })
   ]);
-  if (!permissionRow || !permissionRow.permissions) return [];
+  if (!userRow?.companyId || !permissionRow || !permissionRow.permissions)
+    return [];
+  await ensureCompanyCanonicalPermissions(userRow.companyId);
+  const configRows = await prisma.configuration.findMany({
+    where: {
+      companyId: userRow.companyId,
+      key: { notIn: INTERNAL_ASSET_CONFIG_KEYS }
+    },
+    select: { key: true }
+  });
   const map = parsePermissionMap(permissionRow.permissions);
   const validKeySet = new Set(configRows.map((c) => c.key));
-  return Object.keys(map).filter((key) => validKeySet.has(key) && map[key] === true);
+  return Object.keys(map).filter(
+    (key) => validKeySet.has(key) && map[key] === true
+  );
 }
 async function hasPermission(user, key) {
   if (!user) return false;
@@ -794,7 +864,10 @@ async function canAccessUserManagement(actor) {
 async function getTargetUserPermissions(actor, targetUserId) {
   const hasUserMgmtAccess = await canAccessUserManagement(actor);
   if (!hasUserMgmtAccess) {
-    throw new PermissionServiceError(403, "Forbidden: Insufficient permissions to view or manage users");
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: Insufficient permissions to view or manage users"
+    );
   }
   const targetUser = await prisma.user.findUnique({
     where: { id: targetUserId },
@@ -811,9 +884,13 @@ async function getTargetUserPermissions(actor, targetUserId) {
       "Forbidden: You cannot view or manage permissions of users at or above your hierarchy rank"
     );
   }
+  await ensureCompanyCanonicalPermissions(targetUser.companyId);
   const [configs, targetPermissionRow] = await Promise.all([
     prisma.configuration.findMany({
-      where: { companyId: null },
+      where: {
+        companyId: targetUser.companyId,
+        key: { notIn: INTERNAL_ASSET_CONFIG_KEYS }
+      },
       orderBy: { createdAt: "asc" },
       select: { key: true, name: true }
     }),
@@ -847,11 +924,17 @@ async function updateUserPermissions(actor, targetUserId, rawUpdates) {
     throw new PermissionServiceError(400, "No permission updates provided");
   }
   if (actor.id === targetUserId) {
-    throw new PermissionServiceError(403, "Forbidden: You cannot modify your own permissions");
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: You cannot modify your own permissions"
+    );
   }
   const hasUserMgmtAccess = await canAccessUserManagement(actor);
   if (!hasUserMgmtAccess) {
-    throw new PermissionServiceError(403, "Forbidden: Insufficient permissions to manage users");
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: Insufficient permissions to manage users"
+    );
   }
   const targetUser = await prisma.user.findUnique({
     where: { id: targetUserId },
@@ -863,7 +946,10 @@ async function updateUserPermissions(actor, targetUserId, rawUpdates) {
   const targetRank = targetUser.roleDefinition?.rank ?? 4;
   const targetBypass = Boolean(targetUser.roleDefinition?.bypassPermissions);
   if (targetBypass) {
-    throw new PermissionServiceError(403, "Forbidden: Permissions cannot be modified for unrestricted users");
+    throw new PermissionServiceError(
+      403,
+      "Forbidden: Permissions cannot be modified for unrestricted users"
+    );
   }
   if (!canManageTargetRank(actor, targetRank)) {
     throw new PermissionServiceError(
@@ -871,14 +957,21 @@ async function updateUserPermissions(actor, targetUserId, rawUpdates) {
       "Forbidden: You cannot modify permissions of users at or above your hierarchy rank"
     );
   }
+  await ensureCompanyCanonicalPermissions(targetUser.companyId);
   const validConfigs = await prisma.configuration.findMany({
-    where: { companyId: null },
+    where: {
+      companyId: targetUser.companyId,
+      key: { notIn: INTERNAL_ASSET_CONFIG_KEYS }
+    },
     select: { key: true }
   });
   const validKeySet = new Set(validConfigs.map((c) => c.key));
   for (const update of rawUpdates) {
     if (!validKeySet.has(update.key)) {
-      throw new PermissionServiceError(400, `Unknown configuration key: "${update.key}"`);
+      throw new PermissionServiceError(
+        400,
+        `Unknown configuration key: "${update.key}"`
+      );
     }
   }
   if (!isUnrestrictedUser(actor)) {
@@ -1236,7 +1329,8 @@ async function authenticate(req, res, next) {
         name: user.company.name,
         slug: user.company.slug,
         status: user.company.status,
-        logoUrl: user.company.logoUrl ?? null
+        logoUrl: user.company.logoUrl ?? null,
+        employeeCornerEnabled: Boolean(user.company.employeeCornerEnabled)
       } : null;
       const authUser = {
         id: user.id,
@@ -1344,9 +1438,19 @@ function requireTenantContext(req, res, next) {
   req.tenantId = req.user.companyId;
   return next();
 }
+function requireEmployeeCornerEnabled(req, res, next) {
+  if (req.user?.company?.employeeCornerEnabled !== true) {
+    return res.status(403).json({
+      error: "Employee Corner is not enabled for your company.",
+      code: "FEATURE_DISABLED"
+    });
+  }
+  return next();
+}
 
 // server/socket.ts
 init_prisma();
+import crypto4 from "crypto";
 import { Server as SocketIOServer } from "socket.io";
 
 // server/routes/chat.ts
@@ -1355,6 +1459,129 @@ import { Router } from "express";
 
 // server/services/notificationService.ts
 init_prisma();
+
+// server/services/pushService.ts
+init_prisma();
+import webpush from "web-push";
+var VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY?.trim() || "";
+var VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY?.trim() || "";
+var VAPID_SUBJECT = process.env.VAPID_SUBJECT?.trim() || "mailto:notifications@example.com";
+var vapidEnabled = false;
+var warnedMissingVapid = false;
+if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+  try {
+    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+    vapidEnabled = true;
+  } catch (err) {
+    console.warn("[Push] Invalid VAPID configuration \u2014 Web Push disabled:", err);
+    vapidEnabled = false;
+  }
+} else if (!warnedMissingVapid) {
+  warnedMissingVapid = true;
+  console.warn("[Push] VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY not configured \u2014 Web Push notifications disabled.");
+}
+function isPushEnabled() {
+  return vapidEnabled;
+}
+function getVapidPublicKey() {
+  return vapidEnabled ? VAPID_PUBLIC_KEY : null;
+}
+async function sendPushToUser(params) {
+  if (!vapidEnabled) {
+    return { sent: 0, removed: 0 };
+  }
+  try {
+    const subscriptions = await prisma.pushSubscription.findMany({
+      where: {
+        companyId: params.companyId,
+        userId: params.userId
+      },
+      select: {
+        id: true,
+        endpoint: true,
+        p256dh: true,
+        auth: true
+      }
+    });
+    if (subscriptions.length === 0) {
+      return { sent: 0, removed: 0 };
+    }
+    const payload = JSON.stringify({
+      title: params.title,
+      body: params.body,
+      url: params.url || "/dashboard",
+      tag: params.tag || "workspace-notification",
+      ...params.data || {}
+    });
+    let sent = 0;
+    let removed = 0;
+    await Promise.all(
+      subscriptions.map(async (sub) => {
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys: {
+                p256dh: sub.p256dh,
+                auth: sub.auth
+              }
+            },
+            payload,
+            { TTL: 86400 }
+          );
+          sent += 1;
+        } catch (err) {
+          const statusCode = err?.statusCode;
+          if (statusCode === 404 || statusCode === 410) {
+            await prisma.pushSubscription.deleteMany({
+              where: {
+                id: sub.id,
+                companyId: params.companyId,
+                userId: params.userId
+              }
+            }).catch(() => {
+            });
+            removed += 1;
+          } else {
+            console.error("[Push] Delivery failed for subscription:", sub.id, statusCode || err?.message);
+          }
+        }
+      })
+    );
+    return { sent, removed };
+  } catch (error) {
+    console.error("[Push] Failed to query or send push notifications:", error);
+    return { sent: 0, removed: 0 };
+  }
+}
+async function removeUserPushSubscriptions(params) {
+  try {
+    const result = await prisma.pushSubscription.deleteMany({
+      where: {
+        companyId: params.companyId,
+        userId: params.userId,
+        ...params.endpoint ? { endpoint: params.endpoint } : {}
+      }
+    });
+    return result.count;
+  } catch (error) {
+    console.error("[Push] Failed to remove user push subscriptions:", error);
+    return 0;
+  }
+}
+async function removeCompanyPushSubscriptions(companyId) {
+  try {
+    const result = await prisma.pushSubscription.deleteMany({
+      where: { companyId }
+    });
+    return result.count;
+  } catch (error) {
+    console.error("[Push] Failed to remove company push subscriptions:", error);
+    return 0;
+  }
+}
+
+// server/services/notificationService.ts
 var PUSH_NOTIFICATION_TYPES = /* @__PURE__ */ new Set([
   "chat_mention",
   "chat_direct",
@@ -1392,6 +1619,16 @@ async function createNotification(params) {
       }
     });
     emitToUser(params.userId, "notification:new", notification);
+    if (isPush) {
+      void sendPushToUser({
+        companyId: resolvedCompanyId,
+        userId: params.userId,
+        title: params.title,
+        body: params.message,
+        url: params.linkUrl || "/dashboard",
+        tag: `${params.type}:${notification.id}`
+      });
+    }
     return notification;
   } catch (error) {
     console.error("Failed to create notification:", error);
@@ -1401,6 +1638,63 @@ async function createNotification(params) {
 
 // server/routes/chat.ts
 init_authorizationService();
+
+// server/utils/chatCrypto.ts
+import crypto2 from "crypto";
+var ENCRYPTED_PREFIX = "enc:v1:";
+var ALGORITHM = "aes-256-gcm";
+var IV_LENGTH_BYTES = 12;
+var AUTH_TAG_LENGTH_BYTES = 16;
+function getChatEncryptionKey() {
+  const raw = process.env.CHAT_ENCRYPTION_KEY?.trim();
+  if (!raw || !/^[0-9a-fA-F]{64}$/.test(raw)) {
+    throw new Error(
+      "CHAT_ENCRYPTION_KEY is missing or invalid. Expected a 64-character hex string (32 bytes)."
+    );
+  }
+  return Buffer.from(raw, "hex");
+}
+function encryptChatText(plaintext) {
+  if (!plaintext) return plaintext;
+  if (plaintext.startsWith(ENCRYPTED_PREFIX)) return plaintext;
+  const key = getChatEncryptionKey();
+  const iv = crypto2.randomBytes(IV_LENGTH_BYTES);
+  const cipher = crypto2.createCipheriv(ALGORITHM, key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${ENCRYPTED_PREFIX}${iv.toString("hex")}:${authTag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+function decryptChatText(stored) {
+  if (!stored) return "";
+  if (!stored.startsWith(ENCRYPTED_PREFIX)) return stored;
+  try {
+    const key = getChatEncryptionKey();
+    const payload = stored.slice(ENCRYPTED_PREFIX.length);
+    const parts = payload.split(":");
+    if (parts.length !== 3) {
+      throw new Error("Malformed encrypted payload");
+    }
+    const [ivHex, authTagHex, ciphertextHex] = parts;
+    const iv = Buffer.from(ivHex, "hex");
+    const authTag = Buffer.from(authTagHex, "hex");
+    const ciphertext = Buffer.from(ciphertextHex, "hex");
+    if (iv.length !== IV_LENGTH_BYTES || authTag.length !== AUTH_TAG_LENGTH_BYTES) {
+      throw new Error("Invalid IV or auth tag length");
+    }
+    const decipher = crypto2.createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return decrypted.toString("utf8");
+  } catch (err) {
+    console.error("[ChatCrypto] Failed to decrypt message:", err instanceof Error ? err.message : "Unknown error");
+    return "[Unable to decrypt message]";
+  }
+}
+
+// server/routes/chat.ts
+function decryptMessageBody(msg) {
+  return { ...msg, body: decryptChatText(msg.body) };
+}
 var router = Router();
 router.use(requireTenantContext);
 async function canAccessProjectChat(userId, _userRole, projectId, companyId) {
@@ -1433,6 +1727,127 @@ async function getProjectMembersList(projectId, companyId) {
     project,
     members: Array.from(membersMap.values())
   };
+}
+function computeMessageReceipt(params) {
+  const { authorId, sentAt, participantIds, readStates } = params;
+  const recipients = participantIds.filter((id) => id !== authorId);
+  if (recipients.length === 0) {
+    return { receiptStatus: "sent", deliveredCount: 0, readCount: 0, totalRecipients: 0 };
+  }
+  const byUser = /* @__PURE__ */ new Map();
+  for (const rs of readStates) {
+    const prev = byUser.get(rs.userId);
+    if (!prev || rs.lastReadAt > prev.lastReadAt) {
+      byUser.set(rs.userId, rs);
+    }
+  }
+  const sentMs = sentAt.getTime();
+  let deliveredCount = 0;
+  let readCount = 0;
+  for (const uid of recipients) {
+    const rs = byUser.get(uid);
+    if (!rs) continue;
+    const readMs = rs.lastReadAt && rs.lastReadAt.getTime() > 0 ? rs.lastReadAt.getTime() : 0;
+    const deliveredMs = rs.lastDeliveredAt ? rs.lastDeliveredAt.getTime() : readMs;
+    const isRead = readMs >= sentMs;
+    const isDelivered = isRead || deliveredMs >= sentMs;
+    if (isRead) readCount += 1;
+    if (isDelivered) deliveredCount += 1;
+  }
+  const totalRecipients = recipients.length;
+  const receiptStatus = readCount >= totalRecipients ? "read" : deliveredCount >= totalRecipients ? "delivered" : "sent";
+  return { receiptStatus, deliveredCount, readCount, totalRecipients };
+}
+async function getConversationParticipantIds(conversation, companyId) {
+  if (conversation.type === "DIRECT") {
+    return [conversation.user1Id, conversation.user2Id].filter((id) => Boolean(id));
+  }
+  const { members } = await getProjectMembersList(conversation.projectId, companyId);
+  return members.map((m) => m.id);
+}
+function emitReceiptUpdateToConversation(params) {
+  const { conversation, userId, deliveredAt, readAt } = params;
+  const payload = {
+    conversationId: conversation.id,
+    projectId: conversation.projectId,
+    userId,
+    deliveredAt: deliveredAt ? deliveredAt.toISOString() : void 0,
+    readAt: readAt ? readAt.toISOString() : void 0
+  };
+  if (conversation.type === "GROUP") {
+    emitToProject(conversation.projectId, "chat:receipt:update", payload);
+  } else {
+    if (conversation.user1Id) emitToUser(conversation.user1Id, "chat:receipt:update", payload);
+    if (conversation.user2Id) emitToUser(conversation.user2Id, "chat:receipt:update", payload);
+  }
+}
+async function upsertDeliveryWatermark(params) {
+  const { projectId, conversationId, userId, now = /* @__PURE__ */ new Date() } = params;
+  await prisma.chatReadState.upsert({
+    where: { projectId_userId_conversationId: { projectId, userId, conversationId } },
+    update: { lastDeliveredAt: now },
+    create: {
+      projectId,
+      userId,
+      conversationId,
+      lastDeliveredAt: now,
+      lastReadAt: /* @__PURE__ */ new Date(0)
+    }
+  });
+  return now;
+}
+async function markAllUndeliveredForUser(userId, companyId) {
+  try {
+    if (!companyId) return;
+    const ctx = await getUserHierarchyContext(userId);
+    const projects = await prisma.project.findMany({
+      where: ctx.isExecutive ? { companyId } : { companyId, id: { in: ctx.authorizedProjectIds } },
+      select: { id: true }
+    });
+    const projectIds = projects.map((p) => p.id);
+    if (projectIds.length === 0) return;
+    const conversations = await prisma.chatConversation.findMany({
+      where: {
+        projectId: { in: projectIds },
+        OR: [{ type: "GROUP" }, { user1Id: userId }, { user2Id: userId }]
+      },
+      select: { id: true, projectId: true, type: true, user1Id: true, user2Id: true }
+    });
+    if (conversations.length === 0) return;
+    const existingStates = await prisma.chatReadState.findMany({
+      where: { userId, projectId: { in: projectIds } }
+    });
+    const stateMap = new Map(existingStates.map((rs) => [rs.conversationId || rs.projectId, rs]));
+    const now = /* @__PURE__ */ new Date();
+    for (const conv of conversations) {
+      const rs = stateMap.get(conv.id) || stateMap.get(conv.projectId);
+      const effectiveDelivered = rs?.lastDeliveredAt ?? (rs?.lastReadAt && rs.lastReadAt.getTime() > 0 ? rs.lastReadAt : /* @__PURE__ */ new Date(0));
+      const hasUndelivered = await prisma.chatMessage.findFirst({
+        where: {
+          conversationId: conv.id,
+          authorId: { not: userId },
+          sentAt: { gt: effectiveDelivered },
+          NOT: { deletedForUserIds: { has: userId } }
+        },
+        select: { id: true }
+      });
+      if (hasUndelivered) {
+        await upsertDeliveryWatermark({
+          projectId: conv.projectId,
+          conversationId: conv.id,
+          userId,
+          now
+        });
+        emitReceiptUpdateToConversation({
+          conversation: conv,
+          userId,
+          deliveredAt: now
+        });
+      }
+    }
+  } catch (err) {
+    console.error("[Chat] Failed to mark undelivered messages on connect:", err);
+  }
 }
 async function getOrCreateGroupConversation(projectId) {
   let group = await prisma.chatConversation.findFirst({
@@ -1478,12 +1893,18 @@ router.get("/projects/:id/chat/conversations", requireAuth, async (req, res) => 
       return res.status(404).json({ error: "Project not found" });
     }
     const group = await getOrCreateGroupConversation(projectId);
-    const readStates = await prisma.chatReadState.findMany({
-      where: { projectId, userId: user.id }
+    const allProjectReadStates = await prisma.chatReadState.findMany({
+      where: { projectId }
     });
-    const readStateMap = new Map(readStates.map((rs) => [rs.conversationId || group.id, rs.lastReadAt]));
-    const groupLastRead = readStateMap.get(group.id) || /* @__PURE__ */ new Date(0);
-    const [groupUnreadCount, groupLastMessage] = await Promise.all([
+    const myReadStateMap = new Map(
+      allProjectReadStates.filter((rs) => rs.userId === user.id).map((rs) => [rs.conversationId || group.id, rs.lastReadAt])
+    );
+    const groupMemberIds = members.map((m) => m.id);
+    const groupReadStates = allProjectReadStates.filter(
+      (rs) => rs.conversationId === group.id || rs.conversationId === null
+    );
+    const groupLastRead = myReadStateMap.get(group.id) || /* @__PURE__ */ new Date(0);
+    const [groupUnreadCount, groupLastMessageRaw] = await Promise.all([
       prisma.chatMessage.count({
         where: {
           OR: [
@@ -1491,7 +1912,8 @@ router.get("/projects/:id/chat/conversations", requireAuth, async (req, res) => 
             { projectId, conversationId: null }
           ],
           authorId: { not: user.id },
-          sentAt: { gt: groupLastRead }
+          sentAt: { gt: groupLastRead },
+          NOT: { deletedForUserIds: { has: user.id } }
         }
       }),
       prisma.chatMessage.findFirst({
@@ -1499,12 +1921,22 @@ router.get("/projects/:id/chat/conversations", requireAuth, async (req, res) => 
           OR: [
             { conversationId: group.id },
             { projectId, conversationId: null }
-          ]
+          ],
+          NOT: { deletedForUserIds: { has: user.id } }
         },
         orderBy: { sentAt: "desc" },
         include: { author: { select: { id: true, name: true } } }
       })
     ]);
+    const groupLastMessage = groupLastMessageRaw ? {
+      ...decryptMessageBody(groupLastMessageRaw),
+      ...computeMessageReceipt({
+        authorId: groupLastMessageRaw.authorId,
+        sentAt: groupLastMessageRaw.sentAt,
+        participantIds: groupMemberIds,
+        readStates: groupReadStates
+      })
+    } : null;
     const directConvs = await prisma.chatConversation.findMany({
       where: {
         projectId,
@@ -1520,21 +1952,36 @@ router.get("/projects/:id/chat/conversations", requireAuth, async (req, res) => 
     const directConversationsWithMeta = await Promise.all(
       directConvs.map(async (conv) => {
         const otherUser = conv.user1Id === user.id ? conv.user2 : conv.user1;
-        const lastRead = readStateMap.get(conv.id) || /* @__PURE__ */ new Date(0);
-        const [unreadCount, lastMessage] = await Promise.all([
+        const lastRead = myReadStateMap.get(conv.id) || /* @__PURE__ */ new Date(0);
+        const [unreadCount, lastMessageRaw] = await Promise.all([
           prisma.chatMessage.count({
             where: {
               conversationId: conv.id,
               authorId: { not: user.id },
-              sentAt: { gt: lastRead }
+              sentAt: { gt: lastRead },
+              NOT: { deletedForUserIds: { has: user.id } }
             }
           }),
           prisma.chatMessage.findFirst({
-            where: { conversationId: conv.id },
+            where: {
+              conversationId: conv.id,
+              NOT: { deletedForUserIds: { has: user.id } }
+            },
             orderBy: { sentAt: "desc" },
             include: { author: { select: { id: true, name: true } } }
           })
         ]);
+        const convReadStates = allProjectReadStates.filter((rs) => rs.conversationId === conv.id);
+        const convParticipants = [conv.user1Id, conv.user2Id].filter((id) => Boolean(id));
+        const lastMessage = lastMessageRaw ? {
+          ...decryptMessageBody(lastMessageRaw),
+          ...computeMessageReceipt({
+            authorId: lastMessageRaw.authorId,
+            sentAt: lastMessageRaw.sentAt,
+            participantIds: convParticipants,
+            readStates: convReadStates
+          })
+        } : null;
         return {
           id: conv.id,
           projectId: conv.projectId,
@@ -1593,7 +2040,8 @@ router.get("/projects/:id/chat/conversations/:conversationId/messages", requireA
         OR: [
           { conversationId },
           conversation.type === "GROUP" ? { projectId, conversationId: null } : { conversationId }
-        ]
+        ],
+        NOT: { deletedForUserIds: { has: user.id } }
       },
       orderBy: { sentAt: "asc" },
       include: {
@@ -1603,20 +2051,46 @@ router.get("/projects/:id/chat/conversations/:conversationId/messages", requireA
       }
     });
     const { project, members } = await getProjectMembersList(projectId, req.tenantId);
+    const now = /* @__PURE__ */ new Date();
     await prisma.chatReadState.upsert({
       where: {
         projectId_userId_conversationId: { projectId, userId: user.id, conversationId }
       },
-      update: { lastReadAt: /* @__PURE__ */ new Date() },
-      create: { projectId, userId: user.id, conversationId, lastReadAt: /* @__PURE__ */ new Date() }
+      update: { lastDeliveredAt: now, lastReadAt: now },
+      create: { projectId, userId: user.id, conversationId, lastDeliveredAt: now, lastReadAt: now }
     });
+    emitReceiptUpdateToConversation({
+      conversation,
+      userId: user.id,
+      deliveredAt: now,
+      readAt: now
+    });
+    const convReadStates = await prisma.chatReadState.findMany({
+      where: {
+        projectId,
+        OR: [
+          { conversationId },
+          conversation.type === "GROUP" ? { conversationId: null } : { conversationId }
+        ]
+      }
+    });
+    const participantIds = conversation.type === "DIRECT" ? [conversation.user1Id, conversation.user2Id].filter((id) => Boolean(id)) : members.map((m) => m.id);
+    const messagesWithReceipts = messages.map((m) => ({
+      ...decryptMessageBody(m),
+      ...computeMessageReceipt({
+        authorId: m.authorId,
+        sentAt: m.sentAt,
+        participantIds,
+        readStates: convReadStates
+      })
+    }));
     const otherUser = conversation.type === "DIRECT" ? conversation.user1Id === user.id ? conversation.user2 : conversation.user1 : null;
     res.json({
       conversation: {
         ...conversation,
         otherUser
       },
-      messages,
+      messages: messagesWithReceipts,
       members,
       project: { id: project?.id, name: project?.name }
     });
@@ -1671,12 +2145,14 @@ router.post("/projects/:id/chat/conversations/:conversationId/messages", require
         }
       }
     }
+    const plaintextBody = body.trim();
+    const encryptedBody = encryptChatText(plaintextBody);
     const message = await prisma.chatMessage.create({
       data: {
         projectId,
         conversationId,
         authorId: user.id,
-        body: body.trim(),
+        body: encryptedBody,
         mentions: JSON.stringify(mentionedUserIds)
       },
       include: {
@@ -1689,15 +2165,30 @@ router.post("/projects/:id/chat/conversations/:conversationId/messages", require
       where: { id: conversationId },
       data: { updatedAt: /* @__PURE__ */ new Date() }
     });
+    const now = /* @__PURE__ */ new Date();
     await prisma.chatReadState.upsert({
       where: { projectId_userId_conversationId: { projectId, userId: user.id, conversationId } },
-      update: { lastReadAt: /* @__PURE__ */ new Date() },
-      create: { projectId, userId: user.id, conversationId, lastReadAt: /* @__PURE__ */ new Date() }
+      update: { lastDeliveredAt: now, lastReadAt: now },
+      create: { projectId, userId: user.id, conversationId, lastDeliveredAt: now, lastReadAt: now }
     });
+    const participantIds = conversation.type === "DIRECT" ? [conversation.user1Id, conversation.user2Id].filter((id) => Boolean(id)) : members.map((m) => m.id);
+    const otherParticipants = participantIds.filter((id) => id !== user.id);
+    const onlineRecipients = otherParticipants.filter((id) => isUserOnline(id));
+    for (const rid of onlineRecipients) {
+      await upsertDeliveryWatermark({ projectId, conversationId, userId: rid, now });
+    }
+    const totalRecipients = otherParticipants.length;
+    const deliveredCount = onlineRecipients.length;
+    const receiptStatus = totalRecipients > 0 && deliveredCount >= totalRecipients ? "delivered" : "sent";
     const payload = {
       ...message,
+      body: plaintextBody,
       conversationId,
-      conversationType: conversation.type
+      conversationType: conversation.type,
+      receiptStatus,
+      deliveredCount,
+      readCount: 0,
+      totalRecipients
     };
     if (conversation.type === "GROUP") {
       emitToProject(projectId, "chat:message", payload);
@@ -1788,17 +2279,27 @@ router.post("/projects/:id/chat/conversations/:conversationId/read", requireAuth
     }
     const conversation = await prisma.chatConversation.findFirst({
       where: { id: conversationId, projectId },
-      select: { id: true }
+      select: { id: true, projectId: true, type: true, user1Id: true, user2Id: true }
     });
     if (!conversation) {
       return res.status(404).json({ error: "Conversation not found in this project." });
     }
+    if (conversation.type === "DIRECT" && conversation.user1Id !== user.id && conversation.user2Id !== user.id) {
+      return res.status(403).json({ error: "You do not have permission to access this private direct conversation." });
+    }
+    const now = /* @__PURE__ */ new Date();
     await prisma.chatReadState.upsert({
       where: { projectId_userId_conversationId: { projectId, userId: user.id, conversationId } },
-      update: { lastReadAt: /* @__PURE__ */ new Date() },
-      create: { projectId, userId: user.id, conversationId, lastReadAt: /* @__PURE__ */ new Date() }
+      update: { lastDeliveredAt: now, lastReadAt: now },
+      create: { projectId, userId: user.id, conversationId, lastDeliveredAt: now, lastReadAt: now }
     });
-    res.json({ success: true });
+    emitReceiptUpdateToConversation({
+      conversation,
+      userId: user.id,
+      deliveredAt: now,
+      readAt: now
+    });
+    res.json({ success: true, deliveredAt: now.toISOString(), readAt: now.toISOString() });
   } catch (error) {
     res.status(500).json({ error: "Failed to update read state" });
   }
@@ -1835,7 +2336,8 @@ router.get("/projects/:id/chat", requireAuth, async (req, res) => {
         OR: [
           { conversationId: conversation.id },
           conversation.type === "GROUP" ? { projectId, conversationId: null } : { conversationId: conversation.id }
-        ]
+        ],
+        NOT: { deletedForUserIds: { has: user.id } }
       },
       orderBy: { sentAt: "asc" },
       include: {
@@ -1855,7 +2357,7 @@ router.get("/projects/:id/chat", requireAuth, async (req, res) => {
     res.json({
       conversationId: conversation.id,
       conversationType: conversation.type,
-      messages,
+      messages: messages.map((m) => decryptMessageBody(m)),
       members,
       project: { id: project?.id, name: project?.name }
     });
@@ -1910,12 +2412,14 @@ router.post("/projects/:id/chat", requireAuth, async (req, res) => {
         }
       }
     }
+    const plaintextBody = body.trim();
+    const encryptedBody = encryptChatText(plaintextBody);
     const message = await prisma.chatMessage.create({
       data: {
         projectId,
         conversationId: conversation.id,
         authorId: user.id,
-        body: body.trim(),
+        body: encryptedBody,
         mentions: JSON.stringify(mentionedUserIds)
       },
       include: {
@@ -1930,11 +2434,12 @@ router.post("/projects/:id/chat", requireAuth, async (req, res) => {
     });
     await prisma.chatReadState.upsert({
       where: { projectId_userId_conversationId: { projectId, userId: user.id, conversationId: conversation.id } },
-      update: { lastReadAt: /* @__PURE__ */ new Date() },
-      create: { projectId, userId: user.id, conversationId: conversation.id, lastReadAt: /* @__PURE__ */ new Date() }
+      update: { lastDeliveredAt: /* @__PURE__ */ new Date(), lastReadAt: /* @__PURE__ */ new Date() },
+      create: { projectId, userId: user.id, conversationId: conversation.id, lastDeliveredAt: /* @__PURE__ */ new Date(), lastReadAt: /* @__PURE__ */ new Date() }
     });
     const payload = {
       ...message,
+      body: plaintextBody,
       conversationId: conversation.id,
       conversationType: conversation.type
     };
@@ -2026,7 +2531,8 @@ router.get("/chat/unread-counts", requireAuth, async (req, res) => {
         where: {
           conversationId: conv.id,
           sentAt: { gt: lastRead },
-          authorId: { not: user.id }
+          authorId: { not: user.id },
+          NOT: { deletedForUserIds: { has: user.id } }
         }
       });
       if (count > 0) {
@@ -2040,6 +2546,99 @@ router.get("/chat/unread-counts", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to get unread counts" });
   }
 });
+async function handleDeleteChatMessage(req, res) {
+  try {
+    const { messageId } = req.params;
+    const rawScope = req.body?.scope ?? req.query?.scope;
+    const scope = rawScope === "me" || rawScope === "permanent" ? rawScope : null;
+    const user = req.user;
+    if (!scope) {
+      return res.status(400).json({ error: 'Invalid delete scope. Expected "me" or "permanent".' });
+    }
+    const message = await prisma.chatMessage.findFirst({
+      where: {
+        id: messageId,
+        project: { companyId: req.tenantId }
+      },
+      include: {
+        conversation: {
+          select: { id: true, projectId: true, type: true, user1Id: true, user2Id: true }
+        }
+      }
+    });
+    if (!message) {
+      return res.status(404).json({ error: "Message not found" });
+    }
+    const conversation = message.conversation || await getOrCreateGroupConversation(message.projectId);
+    if (conversation.type === "DIRECT") {
+      if (conversation.user1Id !== user.id && conversation.user2Id !== user.id) {
+        return res.status(403).json({ error: "You are not a participant in this conversation." });
+      }
+    } else {
+      const hasAccess = await canAccessProjectChat(user.id, user.role, message.projectId, req.tenantId);
+      if (!hasAccess) {
+        return res.status(403).json({ error: "You are not a member of this project and cannot modify this chat." });
+      }
+    }
+    const fetchLatestVisible = async (forUserId) => {
+      const latest = await prisma.chatMessage.findFirst({
+        where: {
+          OR: [
+            { conversationId: conversation.id },
+            conversation.type === "GROUP" ? { projectId: message.projectId, conversationId: null } : { conversationId: conversation.id }
+          ],
+          ...forUserId ? { NOT: { deletedForUserIds: { has: forUserId } } } : {}
+        },
+        orderBy: { sentAt: "desc" },
+        include: { author: { select: { id: true, name: true } } }
+      });
+      return latest ? decryptMessageBody(latest) : null;
+    };
+    if (scope === "me") {
+      const nextDeletedFor = Array.from(/* @__PURE__ */ new Set([...message.deletedForUserIds || [], user.id]));
+      await prisma.chatMessage.update({
+        where: { id: messageId },
+        data: { deletedForUserIds: nextDeletedFor }
+      });
+      const newLastMessage2 = await fetchLatestVisible(user.id);
+      const eventPayload2 = {
+        conversationId: conversation.id,
+        projectId: message.projectId,
+        messageId,
+        scope: "me",
+        newLastMessage: newLastMessage2
+      };
+      emitToUser(user.id, "chat:message:deleted", eventPayload2);
+      return res.json({ success: true, ...eventPayload2 });
+    }
+    if (message.authorId !== user.id) {
+      return res.status(403).json({ error: "Only the sender can permanently delete a message." });
+    }
+    await prisma.chatMessage.delete({
+      where: { id: messageId }
+    });
+    const newLastMessage = await fetchLatestVisible();
+    const eventPayload = {
+      conversationId: conversation.id,
+      projectId: message.projectId,
+      messageId,
+      scope: "permanent",
+      newLastMessage
+    };
+    if (conversation.type === "GROUP") {
+      emitToProject(message.projectId, "chat:message:deleted", eventPayload);
+    } else {
+      if (conversation.user1Id) emitToUser(conversation.user1Id, "chat:message:deleted", eventPayload);
+      if (conversation.user2Id) emitToUser(conversation.user2Id, "chat:message:deleted", eventPayload);
+    }
+    return res.json({ success: true, ...eventPayload });
+  } catch (error) {
+    console.error("[Chat] Failed to delete message:", error);
+    return res.status(500).json({ error: "Failed to delete message" });
+  }
+}
+router.delete("/chat/messages/:messageId", requireAuth, handleDeleteChatMessage);
+router.post("/chat/messages/:messageId/delete", requireAuth, handleDeleteChatMessage);
 var chat_default = router;
 
 // server/utils/origins.ts
@@ -2097,8 +2696,84 @@ function getDefaultPortalUrl() {
   return "http://localhost:5173";
 }
 
+// server/utils/agoraCalls.ts
+import crypto3 from "crypto";
+import pkg from "agora-token";
+var { RtcTokenBuilder, RtcRole } = pkg;
+var AGORA_TOKEN_EXPIRY_SECONDS = 1800;
+function getAgoraConfig() {
+  const appId = process.env.AGORA_APP_ID?.trim() || "";
+  const appCertificate = process.env.AGORA_APP_CERTIFICATE?.trim() || "";
+  if (!appId || !appCertificate) {
+    return null;
+  }
+  return { appId, appCertificate };
+}
+function buildTenantChannelName(companyId, conversationId) {
+  const hash = crypto3.createHash("sha256").update(`${companyId}:${conversationId}`).digest("hex").slice(0, 24);
+  return `call_${companyId}_${hash}`;
+}
+function deriveAgoraUid(userId) {
+  const hash = crypto3.createHash("sha256").update(userId).digest();
+  const raw = hash.readUInt32BE(0) & 2147483647;
+  return raw === 0 ? 1 : raw;
+}
+function mintAgoraVoiceToken(companyId, conversationId, userId) {
+  const config = getAgoraConfig();
+  if (!config) {
+    return null;
+  }
+  const channelName = buildTenantChannelName(companyId, conversationId);
+  const uid = deriveAgoraUid(userId);
+  const expiresIn = AGORA_TOKEN_EXPIRY_SECONDS;
+  const token = RtcTokenBuilder.buildTokenWithUid(
+    config.appId,
+    config.appCertificate,
+    channelName,
+    uid,
+    RtcRole.PUBLISHER,
+    expiresIn,
+    expiresIn
+  );
+  return {
+    appId: config.appId,
+    channelName,
+    token,
+    uid,
+    expiresIn
+  };
+}
+
 // server/socket.ts
 var io = null;
+var activeTypingBySocket = /* @__PURE__ */ new Map();
+var activeCalls = /* @__PURE__ */ new Map();
+var busyUsers = /* @__PURE__ */ new Map();
+function cleanupCallSession(callId) {
+  const session = activeCalls.get(callId);
+  if (!session) return;
+  if (session.timeoutHandle) {
+    clearTimeout(session.timeoutHandle);
+    session.timeoutHandle = void 0;
+  }
+  for (const uid of session.joinedUserIds) {
+    if (busyUsers.get(uid) === callId) {
+      busyUsers.delete(uid);
+    }
+  }
+  if (busyUsers.get(session.callerId) === callId) {
+    busyUsers.delete(session.callerId);
+  }
+  activeCalls.delete(callId);
+}
+function getAllInvolvedUserIds(session) {
+  return Array.from(/* @__PURE__ */ new Set([session.callerId, ...session.targetUserIds, ...session.joinedUserIds]));
+}
+function isUserOnline(userId) {
+  if (!io || !userId) return false;
+  const room = io.sockets.adapter.rooms.get(`user:${userId}`);
+  return Boolean(room && room.size > 0);
+}
 async function authenticateSocketToken(socket, token) {
   const verified = verifySessionToken(token);
   if (!verified?.userId) {
@@ -2111,7 +2786,7 @@ async function authenticateSocketToken(socket, token) {
         deletedAt: null,
         isSignupCompleted: true
       },
-      select: { id: true, name: true, email: true, role: true }
+      select: { id: true, name: true, email: true, role: true, companyId: true }
     });
     if (user) {
       socket.data.userId = user.id;
@@ -2165,9 +2840,72 @@ function initSocket(httpServer2) {
   });
   io.on("connection", (socket) => {
     const authenticatedUserId = socket.data?.userId;
+    const authenticatedUser = socket.data?.user;
     if (authenticatedUserId) {
       socket.join(`user:${authenticatedUserId}`);
+      if (authenticatedUser?.companyId) {
+        void markAllUndeliveredForUser(authenticatedUserId, authenticatedUser.companyId);
+      }
     }
+    const resolveAuthorizedConversation = async (conversationId) => {
+      if (!conversationId || typeof conversationId !== "string" || !authenticatedUser?.id || !authenticatedUser.companyId) {
+        return null;
+      }
+      const conv = await prisma.chatConversation.findFirst({
+        where: { id: conversationId, project: { companyId: authenticatedUser.companyId } },
+        select: { id: true, projectId: true, type: true, user1Id: true, user2Id: true }
+      });
+      if (!conv) return null;
+      if (conv.type === "DIRECT") {
+        if (conv.user1Id !== authenticatedUser.id && conv.user2Id !== authenticatedUser.id) {
+          return null;
+        }
+      } else {
+        const hasAccess = await canAccessProjectChat(
+          authenticatedUser.id,
+          authenticatedUser.role,
+          conv.projectId,
+          authenticatedUser.companyId
+        );
+        if (!hasAccess) return null;
+      }
+      const participantIds = await getConversationParticipantIds(conv, authenticatedUser.companyId);
+      const otherParticipantIds = participantIds.filter((id) => id !== authenticatedUser.id);
+      return { conv, otherParticipantIds };
+    };
+    const handleTypingEvent = async (conversationId, isTyping) => {
+      try {
+        if (!authenticatedUser?.id || !conversationId) return;
+        const resolved = await resolveAuthorizedConversation(conversationId);
+        if (!resolved) return;
+        const { conv, otherParticipantIds } = resolved;
+        let socketMap = activeTypingBySocket.get(socket.id);
+        if (isTyping) {
+          if (!socketMap) {
+            socketMap = /* @__PURE__ */ new Map();
+            activeTypingBySocket.set(socket.id, socketMap);
+          }
+          socketMap.set(conv.id, { projectId: conv.projectId });
+        } else if (socketMap) {
+          socketMap.delete(conv.id);
+          if (socketMap.size === 0) {
+            activeTypingBySocket.delete(socket.id);
+          }
+        }
+        const updatePayload = {
+          conversationId: conv.id,
+          projectId: conv.projectId,
+          userId: authenticatedUser.id,
+          userName: authenticatedUser.name || "Team Member",
+          isTyping
+        };
+        for (const recipientId of otherParticipantIds) {
+          emitToUser(recipientId, "chat:typing:update", updatePayload);
+        }
+      } catch (err) {
+        console.error("[Socket] Typing event error:", err);
+      }
+    };
     socket.on("join:project", async (data, callback) => {
       try {
         const projectId = typeof data === "string" ? data : data?.projectId;
@@ -2201,37 +2939,357 @@ function initSocket(httpServer2) {
         socket.leave(`project:${projectId}`);
       }
     });
+    socket.on("chat:typing:start", (payload) => {
+      void handleTypingEvent(payload?.conversationId, true);
+    });
+    socket.on("chat:typing:stop", (payload) => {
+      void handleTypingEvent(payload?.conversationId, false);
+    });
     socket.on("typing:start", (payload) => {
-      const userId = socket.data?.userId;
-      if (!userId || !payload || typeof payload !== "object") return;
-      const { projectId, conversationId, recipientId } = payload;
-      if (projectId !== void 0 && typeof projectId !== "string") return;
-      if (conversationId !== void 0 && typeof conversationId !== "string") return;
-      if (recipientId !== void 0 && typeof recipientId !== "string") return;
-      if (!projectId || !socket.rooms.has(`project:${projectId}`)) return;
-      const senderName = socket.data?.user?.name || (typeof payload.userName === "string" ? payload.userName : "Someone");
-      if (recipientId) {
-        emitToUser(recipientId, "chat:typing", { projectId, conversationId, userName: senderName, isTyping: true });
-      } else {
-        socket.to(`project:${projectId}`).emit("chat:typing", { projectId, conversationId, userName: senderName, isTyping: true });
-      }
+      void handleTypingEvent(payload?.conversationId, true);
     });
     socket.on("typing:stop", (payload) => {
-      const userId = socket.data?.userId;
-      if (!userId || !payload || typeof payload !== "object") return;
-      const { projectId, conversationId, recipientId } = payload;
-      if (projectId !== void 0 && typeof projectId !== "string") return;
-      if (conversationId !== void 0 && typeof conversationId !== "string") return;
-      if (recipientId !== void 0 && typeof recipientId !== "string") return;
-      if (!projectId || !socket.rooms.has(`project:${projectId}`)) return;
-      const senderName = socket.data?.user?.name || (typeof payload.userName === "string" ? payload.userName : "Someone");
-      if (recipientId) {
-        emitToUser(recipientId, "chat:typing", { projectId, conversationId, userName: senderName, isTyping: false });
+      void handleTypingEvent(payload?.conversationId, false);
+    });
+    socket.on("chat:message:delivered", async (payload) => {
+      try {
+        if (!authenticatedUser?.id || !payload?.conversationId) return;
+        const resolved = await resolveAuthorizedConversation(payload.conversationId);
+        if (!resolved) return;
+        const now = await upsertDeliveryWatermark({
+          projectId: resolved.conv.projectId,
+          conversationId: resolved.conv.id,
+          userId: authenticatedUser.id
+        });
+        emitReceiptUpdateToConversation({
+          conversation: resolved.conv,
+          userId: authenticatedUser.id,
+          deliveredAt: now
+        });
+      } catch (err) {
+        console.error("[Socket] chat:message:delivered error:", err);
+      }
+    });
+    socket.on("chat:messages:read", async (payload) => {
+      try {
+        if (!authenticatedUser?.id || !payload?.conversationId) return;
+        const resolved = await resolveAuthorizedConversation(payload.conversationId);
+        if (!resolved) return;
+        const now = /* @__PURE__ */ new Date();
+        await prisma.chatReadState.upsert({
+          where: {
+            projectId_userId_conversationId: {
+              projectId: resolved.conv.projectId,
+              userId: authenticatedUser.id,
+              conversationId: resolved.conv.id
+            }
+          },
+          update: { lastDeliveredAt: now, lastReadAt: now },
+          create: {
+            projectId: resolved.conv.projectId,
+            userId: authenticatedUser.id,
+            conversationId: resolved.conv.id,
+            lastDeliveredAt: now,
+            lastReadAt: now
+          }
+        });
+        emitReceiptUpdateToConversation({
+          conversation: resolved.conv,
+          userId: authenticatedUser.id,
+          deliveredAt: now,
+          readAt: now
+        });
+      } catch (err) {
+        console.error("[Socket] chat:messages:read error:", err);
+      }
+    });
+    const handleUserLeaveOrEndCall = (userId, callId, reason = "ended") => {
+      const session = activeCalls.get(callId);
+      if (!session) return;
+      session.joinedUserIds.delete(userId);
+      session.participantInfo.delete(userId);
+      if (busyUsers.get(userId) === callId) {
+        busyUsers.delete(userId);
+      }
+      const shouldTerminate = session.type === "direct" || session.joinedUserIds.size <= 1;
+      if (shouldTerminate) {
+        const involved = getAllInvolvedUserIds(session);
+        cleanupCallSession(callId);
+        for (const uid of involved) {
+          emitToUser(uid, "call:ended", {
+            callId,
+            conversationId: session.conversationId,
+            reason,
+            endedBy: userId
+          });
+        }
       } else {
-        socket.to(`project:${projectId}`).emit("chat:typing", { projectId, conversationId, userName: senderName, isTyping: false });
+        const remainingParticipants = Array.from(session.participantInfo.values());
+        for (const uid of session.joinedUserIds) {
+          emitToUser(uid, "call:participant:left", {
+            callId,
+            conversationId: session.conversationId,
+            userId,
+            participants: remainingParticipants
+          });
+        }
+      }
+    };
+    socket.on(
+      "call:initiate",
+      async (payload, callback) => {
+        try {
+          if (!authenticatedUser?.id || !authenticatedUser.companyId || !payload?.conversationId) {
+            callback?.({ error: "Invalid call request" });
+            return;
+          }
+          if (busyUsers.has(authenticatedUser.id)) {
+            callback?.({ error: "You are already in an active call." });
+            return;
+          }
+          const resolved = await resolveAuthorizedConversation(payload.conversationId);
+          if (!resolved) {
+            callback?.({ error: "Conversation not found or access denied." });
+            return;
+          }
+          const { conv, otherParticipantIds } = resolved;
+          const callType = conv.type === "DIRECT" ? "direct" : "group";
+          if (callType === "direct") {
+            const targetId = otherParticipantIds[0];
+            if (!targetId) {
+              callback?.({ error: "Recipient not found." });
+              return;
+            }
+            if (busyUsers.has(targetId)) {
+              socket.emit("call:busy", { conversationId: conv.id, targetUserId: targetId });
+              callback?.({ error: "User is busy on another call.", busy: true });
+              return;
+            }
+            if (!isUserOnline(targetId)) {
+              socket.emit("call:unavailable", {
+                conversationId: conv.id,
+                message: "User is currently offline."
+              });
+              callback?.({ error: "User is currently offline.", offline: true });
+              return;
+            }
+          } else if (otherParticipantIds.length === 0) {
+            socket.emit("call:unavailable", {
+              conversationId: conv.id,
+              message: "No other members available in this group."
+            });
+            callback?.({ error: "No other members available in this group." });
+            return;
+          }
+          let groupName;
+          if (callType === "group") {
+            const proj = await prisma.project.findUnique({
+              where: { id: conv.projectId },
+              select: { name: true }
+            });
+            groupName = proj?.name || "Group Discussion";
+          }
+          const callId = crypto4.randomUUID();
+          const channelName = buildTenantChannelName(authenticatedUser.companyId, conv.id);
+          const callerInfo = {
+            id: authenticatedUser.id,
+            name: authenticatedUser.name || "Team Member",
+            uid: deriveAgoraUid(authenticatedUser.id)
+          };
+          const session = {
+            callId,
+            companyId: authenticatedUser.companyId,
+            conversationId: conv.id,
+            projectId: conv.projectId,
+            type: callType,
+            channelName,
+            callerId: authenticatedUser.id,
+            callerName: callerInfo.name,
+            groupName,
+            targetUserIds: otherParticipantIds,
+            joinedUserIds: /* @__PURE__ */ new Set([authenticatedUser.id]),
+            participantInfo: /* @__PURE__ */ new Map([[authenticatedUser.id, callerInfo]]),
+            createdAt: Date.now()
+          };
+          session.timeoutHandle = setTimeout(() => {
+            const live = activeCalls.get(callId);
+            if (!live) return;
+            if (live.joinedUserIds.size <= 1) {
+              const involved = getAllInvolvedUserIds(live);
+              cleanupCallSession(callId);
+              for (const uid of involved) {
+                emitToUser(uid, "call:missed", {
+                  callId,
+                  conversationId: live.conversationId
+                });
+              }
+            }
+          }, 35e3);
+          activeCalls.set(callId, session);
+          busyUsers.set(authenticatedUser.id, callId);
+          const participants = Array.from(session.participantInfo.values());
+          socket.emit("call:started", {
+            callId,
+            conversationId: conv.id,
+            projectId: conv.projectId,
+            type: callType,
+            channelName,
+            groupName,
+            participants
+          });
+          callback?.({
+            ok: true,
+            callId,
+            channelName,
+            type: callType,
+            groupName,
+            participants
+          });
+          for (const targetId of otherParticipantIds) {
+            emitToUser(targetId, "call:incoming", {
+              callId,
+              conversationId: conv.id,
+              projectId: conv.projectId,
+              type: callType,
+              channelName,
+              caller: { id: callerInfo.id, name: callerInfo.name },
+              groupName
+            });
+          }
+        } catch (err) {
+          console.error("[Socket] call:initiate error:", err);
+          callback?.({ error: "Failed to initiate call" });
+        }
+      }
+    );
+    socket.on("call:accept", async (payload, callback) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !authenticatedUser.companyId || !callId) {
+          callback?.({ error: "Invalid call accept payload" });
+          return;
+        }
+        const session = activeCalls.get(callId);
+        if (!session || session.companyId !== authenticatedUser.companyId) {
+          callback?.({ error: "Call has ended or is no longer available." });
+          return;
+        }
+        if (!session.targetUserIds.includes(authenticatedUser.id)) {
+          callback?.({ error: "You are not invited to this call." });
+          return;
+        }
+        if (session.timeoutHandle) {
+          clearTimeout(session.timeoutHandle);
+          session.timeoutHandle = void 0;
+        }
+        const accepterInfo = {
+          id: authenticatedUser.id,
+          name: authenticatedUser.name || "Team Member",
+          uid: deriveAgoraUid(authenticatedUser.id)
+        };
+        session.joinedUserIds.add(authenticatedUser.id);
+        session.participantInfo.set(authenticatedUser.id, accepterInfo);
+        busyUsers.set(authenticatedUser.id, callId);
+        const participants = Array.from(session.participantInfo.values());
+        emitToUser(authenticatedUser.id, "call:handled", {
+          callId,
+          action: "accepted"
+        });
+        for (const uid of session.joinedUserIds) {
+          emitToUser(uid, "call:accepted", {
+            callId,
+            conversationId: session.conversationId,
+            acceptedBy: accepterInfo,
+            participants
+          });
+        }
+        callback?.({
+          ok: true,
+          callId,
+          conversationId: session.conversationId,
+          projectId: session.projectId,
+          type: session.type,
+          channelName: session.channelName,
+          groupName: session.groupName,
+          participants
+        });
+      } catch (err) {
+        console.error("[Socket] call:accept error:", err);
+        callback?.({ error: "Failed to accept call" });
+      }
+    });
+    socket.on("call:reject", (payload) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !callId) return;
+        const session = activeCalls.get(callId);
+        if (!session || session.companyId !== authenticatedUser.companyId) return;
+        emitToUser(authenticatedUser.id, "call:handled", {
+          callId,
+          action: "rejected"
+        });
+        if (session.type === "direct" && session.joinedUserIds.size <= 1) {
+          cleanupCallSession(callId);
+          emitToUser(session.callerId, "call:rejected", {
+            callId,
+            conversationId: session.conversationId,
+            rejectedBy: {
+              id: authenticatedUser.id,
+              name: authenticatedUser.name || "Team Member"
+            }
+          });
+        }
+      } catch (err) {
+        console.error("[Socket] call:reject error:", err);
+      }
+    });
+    socket.on("call:cancel", (payload) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !callId) return;
+        const session = activeCalls.get(callId);
+        if (!session || session.callerId !== authenticatedUser.id) return;
+        const involved = getAllInvolvedUserIds(session);
+        cleanupCallSession(callId);
+        for (const uid of involved) {
+          emitToUser(uid, "call:ended", {
+            callId,
+            conversationId: session.conversationId,
+            reason: "cancelled",
+            endedBy: authenticatedUser.id
+          });
+        }
+      } catch (err) {
+        console.error("[Socket] call:cancel error:", err);
+      }
+    });
+    socket.on("call:end", (payload) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !callId) return;
+        handleUserLeaveOrEndCall(authenticatedUser.id, callId, "ended");
+      } catch (err) {
+        console.error("[Socket] call:end error:", err);
       }
     });
     socket.on("disconnect", () => {
+      const tracked = activeTypingBySocket.get(socket.id);
+      if (tracked && tracked.size > 0) {
+        for (const [convId] of tracked.entries()) {
+          void handleTypingEvent(convId, false);
+        }
+      }
+      activeTypingBySocket.delete(socket.id);
+      if (authenticatedUserId) {
+        const userRoom = io?.sockets.adapter.rooms.get(`user:${authenticatedUserId}`);
+        const remaining = userRoom ? userRoom.size : 0;
+        if (remaining === 0) {
+          const activeCallId = busyUsers.get(authenticatedUserId);
+          if (activeCallId) {
+            handleUserLeaveOrEndCall(authenticatedUserId, activeCallId, "disconnected");
+          }
+        }
+      }
     });
   });
   return io;
@@ -2300,7 +3358,7 @@ init_prisma();
 import { Router as Router2 } from "express";
 
 // server/services/otpService.ts
-import crypto2 from "crypto";
+import crypto5 from "crypto";
 var OTP_EXPIRATION_MINUTES = 5;
 var OTP_EXPIRATION_MS = OTP_EXPIRATION_MINUTES * 60 * 1e3;
 var RESEND_COOLDOWN_SECONDS = 60;
@@ -2308,15 +3366,15 @@ var RESEND_COOLDOWN_MS = RESEND_COOLDOWN_SECONDS * 1e3;
 var MAX_VERIFICATION_ATTEMPTS = 5;
 var MAX_RESEND_COUNT = 5;
 function generateOtp() {
-  return crypto2.randomInt(1e5, 1e6).toString();
+  return crypto5.randomInt(1e5, 1e6).toString();
 }
 function getOtpExpiration() {
   return new Date(Date.now() + OTP_EXPIRATION_MS);
 }
 function hashOtp(otp, userId, purpose) {
-  const salt = crypto2.randomBytes(16).toString("hex");
+  const salt = crypto5.randomBytes(16).toString("hex");
   const payload = `${userId}:${purpose}:${otp.trim()}`;
-  const hash = crypto2.createHmac("sha256", salt).update(payload).digest("hex");
+  const hash = crypto5.createHmac("sha256", salt).update(payload).digest("hex");
   return `${salt}:${hash}`;
 }
 function verifyOtp(submittedOtp, storedHash, userId, purpose) {
@@ -2325,11 +3383,11 @@ function verifyOtp(submittedOtp, storedHash, userId, purpose) {
     const [salt, expectedHash] = storedHash.split(":");
     if (!salt || !expectedHash) return false;
     const payload = `${userId}:${purpose}:${submittedOtp.trim()}`;
-    const actualHash = crypto2.createHmac("sha256", salt).update(payload).digest("hex");
+    const actualHash = crypto5.createHmac("sha256", salt).update(payload).digest("hex");
     const expectedBuffer = Buffer.from(expectedHash, "hex");
     const actualBuffer = Buffer.from(actualHash, "hex");
     if (expectedBuffer.length !== actualBuffer.length) return false;
-    return crypto2.timingSafeEqual(expectedBuffer, actualBuffer);
+    return crypto5.timingSafeEqual(expectedBuffer, actualBuffer);
   } catch {
     return false;
   }
@@ -3116,12 +4174,16 @@ async function dispatchLeaveSubmissionEmails(params) {
   };
 }
 async function sendTaskAssignmentEmail(params) {
+  const isStandalone = Boolean(params.isGeneralTask || !params.projectName);
   try {
     const {
       to,
       assigneeName,
       assignerName,
       projectName,
+      category,
+      description,
+      ctaPath,
       taskTitle,
       priority,
       plannedStart,
@@ -3130,9 +4192,11 @@ async function sendTaskAssignmentEmail(params) {
       frequency = "ONE_TIME",
       dailyHours
     } = params;
-    const from = getFromAddress();
-    const transporter = getTransporter();
     const portalUrl = resolvePortalUrl();
+    const contextLabel = projectName ? projectName : category ? `General Tasks \u2014 ${category}` : "General Tasks";
+    const targetPath = ctaPath || (isStandalone ? "/general-tasks" : "/projects");
+    const ctaUrl = `${portalUrl}${targetPath.startsWith("/") ? targetPath : `/${targetPath}`}`;
+    const ctaLabel = isStandalone ? "Open General Tasks" : "Open PugArch Projects";
     const timeZone = getAppTimeZone();
     const fmtDate = (d) => new Date(d).toLocaleDateString("en-US", {
       month: "short",
@@ -3143,18 +4207,20 @@ async function sendTaskAssignmentEmail(params) {
     const startStr = fmtDate(plannedStart);
     const endStr = fmtDate(plannedEnd);
     const scheduleLabel = frequency === "DAILY" && dailyHours ? `Daily (${dailyHours} hrs/day, ${plannedHours} hrs total)` : frequency === "WEEKLY" ? `Weekly (${plannedHours} hrs planned)` : `One-time (${plannedHours} hrs planned)`;
-    const subject = `New Task Assigned: ${taskTitle} (${projectName})`;
+    const subject = isStandalone ? `New General Task Assigned: ${taskTitle} (${contextLabel})` : `New Task Assigned: ${taskTitle} (${contextLabel})`;
     const text = `
 Hello ${assigneeName || "Team Member"},
 
-${assignerName} has assigned you a new task in "${projectName}":
+${assignerName} has assigned you a new ${isStandalone ? "general task" : "task"} in "${contextLabel}":
 
-Task: ${taskTitle}
+Task: ${taskTitle}${description ? `
+Description: ${description}` : ""}${isStandalone && category ? `
+Category: ${category}` : ""}
 Priority: ${priority}
 Schedule: ${startStr} to ${endStr}
 Effort: ${scheduleLabel}
 
-View your tasks on PugArch: ${portalUrl}/projects
+View your tasks on PugArch: ${ctaUrl}
 
 \u2014
 PugArch Projects Cloud
@@ -3173,20 +4239,21 @@ PugArch Projects Cloud
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#FFFFFF;border-radius:20px;border:1px solid #EAE3D5;overflow:hidden;">
           <tr>
             <td style="padding:24px 28px;border-bottom:1px solid #F0EAE0;background-color:#FBF9F4;">
-              <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#C85A32;">Task Assignment</div>
+              <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#C85A32;">${isStandalone ? "General Task Assignment" : "Task Assignment"}</div>
               <h1 style="margin:6px 0 0;font-size:20px;line-height:1.3;color:#231E1B;">${taskTitle}</h1>
             </td>
           </tr>
           <tr>
             <td style="padding:24px 28px;font-size:14px;line-height:1.6;color:#4B443D;">
               <p style="margin:0 0 16px;">Hello <strong>${assigneeName || "Team Member"}</strong>,</p>
-              <p style="margin:0 0 16px;"><strong>${assignerName}</strong> assigned you a task in <strong>${projectName}</strong>.</p>
+              <p style="margin:0 0 16px;"><strong>${assignerName}</strong> assigned you a ${isStandalone ? "general task" : "task"} in <strong>${contextLabel}</strong>.</p>${description ? `<p style="margin:0 0 16px;font-size:13px;color:#5D554D;">${description}</p>` : ""}
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#FAF8F4;border:1px solid #EBE4D5;border-radius:12px;padding:14px 16px;margin-bottom:20px;font-size:13px;">
+                ${isStandalone && category ? `<tr><td style="padding:4px 0;color:#70675D;width:110px;">Category</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${category}</td></tr>` : ""}
                 <tr><td style="padding:4px 0;color:#70675D;width:110px;">Priority</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${priority}</td></tr>
                 <tr><td style="padding:4px 0;color:#70675D;">Dates</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${startStr} \u2013 ${endStr}</td></tr>
                 <tr><td style="padding:4px 0;color:#70675D;">Effort</td><td style="padding:4px 0;font-weight:600;color:#231E1B;">${scheduleLabel}</td></tr>
               </table>
-              <a href="${portalUrl}/projects" style="display:inline-block;padding:10px 20px;background-color:#C85A32;color:#FFFFFF;text-decoration:none;border-radius:999px;font-size:13px;font-weight:600;">Open PugArch Projects</a>
+              <a href="${ctaUrl}" style="display:inline-block;padding:10px 20px;background-color:#C85A32;color:#FFFFFF;text-decoration:none;border-radius:999px;font-size:13px;font-weight:600;">${ctaLabel}</a>
             </td>
           </tr>
         </table>
@@ -3196,9 +4263,15 @@ PugArch Projects Cloud
 </body>
 </html>`.trim();
     const result = await deliverMail({ to, subject, text, html });
+    if (!result.delivered && !result.unconfigured && isStandalone) {
+      console.error("[GeneralTask Email Failed]", { to, taskTitle });
+    }
     return { delivered: result.delivered, mockLogged: result.unconfigured };
   } catch (err) {
-    console.error("[EmailService] Failed to send task assignment email:", err?.message || err);
+    console.error(
+      isStandalone ? "[GeneralTask Email Failed]" : "[EmailService] Failed to send task assignment email:",
+      err?.message || err
+    );
     return { delivered: false };
   }
 }
@@ -3264,6 +4337,76 @@ async function sendReminderEmail(params) {
     return false;
   }
 }
+async function sendIssueWorkflowEmail(params) {
+  try {
+    const {
+      to,
+      recipientName,
+      actorName,
+      projectName,
+      projectId,
+      issueTitle,
+      severity,
+      action,
+      note
+    } = params;
+    const portalUrl = resolvePortalUrl();
+    const issueUrl = `${portalUrl}/projects/${projectId}?tab=issues`;
+    const isResolved = action === "MARK_RESOLVED";
+    const eyebrow = isResolved ? "Issue Resolution \u2014 Verification Required" : "Issue Reopened \u2014 Action Required";
+    const subject = isResolved ? `Issue Marked Resolved \u2014 Please Verify: ${issueTitle} (${projectName})` : `Issue Still Not Resolved \u2014 Reassigned: ${issueTitle} (${projectName})`;
+    const headline = isResolved ? `<strong>${actorName}</strong> marked <strong>"${issueTitle}"</strong> as resolved in <strong>${projectName}</strong>. Please verify and close the issue.` : `<strong>${actorName}</strong> reopened <strong>"${issueTitle}"</strong> in <strong>${projectName}</strong>${note ? `: "${note}"` : " \u2014 still not resolved."}`;
+    const text = [
+      `Hello ${recipientName || "Team Member"},`,
+      "",
+      isResolved ? `${actorName} marked "${issueTitle}" as resolved in "${projectName}". Please verify and close the issue.` : `${actorName} reopened "${issueTitle}" in "${projectName}"${note ? `: ${note}` : " \u2014 still not resolved."}`,
+      `Severity: ${severity}`,
+      note ? `Note: ${note}` : "",
+      "",
+      `Open Project Issues: ${issueUrl}`
+    ].filter(Boolean).join("\n");
+    const html = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin:0;padding:0;background-color:#F7F4ED;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#231E1B;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F7F4ED;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#FFFFFF;border-radius:20px;border:1px solid #EAE3D5;overflow:hidden;">
+          <tr>
+            <td style="padding:24px 28px;border-bottom:1px solid #F0EAE0;background-color:#FBF9F4;">
+              <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#6A0D2A;">${eyebrow}</div>
+              <h1 style="margin:6px 0 0;font-size:20px;line-height:1.3;color:#231E1B;">${issueTitle}</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:24px 28px;font-size:14px;line-height:1.6;color:#4B443D;">
+              <p style="margin:0 0 14px;">Hello <strong>${recipientName || "Team Member"}</strong>,</p>
+              <p style="margin:0 0 16px;">${headline}</p>
+              ${note ? `<p style="margin:0 0 16px;padding:12px 14px;background-color:#FAF8F4;border:1px solid #EBE4D5;border-radius:12px;font-size:13px;"><strong>Note:</strong> ${note}</p>` : ""}
+              <a href="${issueUrl}" style="display:inline-block;padding:10px 20px;background-color:#6A0D2A;color:#FFFFFF;text-decoration:none;border-radius:999px;font-size:13px;font-weight:600;">Review Issue</a>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`.trim();
+    const result = await deliverMail({ to, subject, text, html });
+    if (!result.delivered && !result.unconfigured) {
+      console.error("[IssueWorkflow Email Failed]", { to, action, issueTitle });
+    }
+    return { delivered: result.delivered };
+  } catch (err) {
+    console.error("[IssueWorkflow Email Failed]", err?.message || err);
+    return { delivered: false };
+  }
+}
 
 // server/routes/auth.ts
 var router2 = Router2();
@@ -3316,24 +4459,35 @@ router2.get("/me", async (req, res) => {
     if (!req.user) {
       return res.status(401).json({ error: "Not authenticated" });
     }
-    const allUsers = req.user.companyId ? await prisma.user.findMany({
-      where: {
-        companyId: req.user.companyId,
-        isSignupCompleted: true,
-        deletedAt: null
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        department: true,
-        avatarUrl: true
-      },
-      orderBy: { name: "asc" }
-    }) : [];
+    const [allUsers, pushSubscriptionCount] = await Promise.all([
+      req.user.companyId ? prisma.user.findMany({
+        where: {
+          companyId: req.user.companyId,
+          isSignupCompleted: true,
+          deletedAt: null
+        },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          department: true,
+          avatarUrl: true
+        },
+        orderBy: { name: "asc" }
+      }) : Promise.resolve([]),
+      !req.user.isSuperAdmin && req.user.companyId ? prisma.pushSubscription.count({
+        where: {
+          companyId: req.user.companyId,
+          userId: req.user.id
+        }
+      }) : Promise.resolve(0)
+    ]);
     res.json({
-      currentUser: req.user,
+      currentUser: {
+        ...req.user,
+        desktopPushEnabled: pushSubscriptionCount > 0
+      },
       isSuperAdmin: req.user.isSuperAdmin,
       companyId: req.user.companyId,
       company: req.user.company,
@@ -3406,7 +4560,8 @@ router2.post("/login", authLoginLimiter, async (req, res) => {
       name: user.company.name,
       slug: user.company.slug,
       status: user.company.status,
-      logoUrl: user.company.logoUrl ?? null
+      logoUrl: user.company.logoUrl ?? null,
+      employeeCornerEnabled: Boolean(user.company.employeeCornerEnabled)
     } : null;
     const token = signSessionToken(user.id);
     setSessionCookie(res, token);
@@ -4082,7 +5237,172 @@ router2.post("/reset-password", otpResetLimiter, async (req, res) => {
     res.status(500).json({ error: "Failed to reset password" });
   }
 });
-router2.post("/logout", (req, res) => {
+router2.post("/change-password/send-otp", requireAuth, otpResetLimiter, async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized: Authentication required." });
+    }
+    const user = await prisma.user.findUnique({
+      where: { id: userId }
+    });
+    if (!user || user.deletedAt !== null) {
+      return res.status(404).json({ error: "Account not found." });
+    }
+    const cooldownKey = `pw-change:${user.id}`;
+    const cooldown = checkInMemoryOtpCooldown(cooldownKey);
+    if (!cooldown.allowed) {
+      return res.status(429).json({
+        error: `Please wait ${cooldown.remainingSeconds} seconds before requesting another verification code.`,
+        remainingSeconds: cooldown.remainingSeconds
+      });
+    }
+    const code = generateOtp();
+    const { serialized, expiry } = createVerificationChallenge({
+      code,
+      userId: user.id,
+      purpose: "PASSWORD_RESET"
+    });
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        resetToken: serialized,
+        resetTokenExpiry: expiry
+      }
+    });
+    try {
+      await sendPasswordResetOtpEmail({
+        to: user.email,
+        name: user.name,
+        otp: code
+      });
+    } catch (deliveryError) {
+      console.error("Change password OTP email delivery error:", deliveryError);
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          resetToken: null,
+          resetTokenExpiry: null
+        }
+      });
+      return res.status(502).json({
+        error: "Failed to deliver verification email. Please check your email configuration and try again."
+      });
+    }
+    recordInMemoryOtpCooldown(cooldownKey);
+    return res.json({
+      success: true,
+      message: "A 6-digit verification code has been sent to your email."
+    });
+  } catch (error) {
+    console.error("Change password send-otp error:", error);
+    return res.status(500).json({ error: "Failed to send verification code." });
+  }
+});
+router2.post("/change-password", requireAuth, otpResetLimiter, async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized: Authentication required." });
+    }
+    const { code, newPassword, confirmPassword } = req.body || {};
+    if (!code || typeof code !== "string" || !/^\d{6}$/.test(code.trim())) {
+      return res.status(400).json({ error: "Please enter a valid 6-digit verification code." });
+    }
+    if (!newPassword || typeof newPassword !== "string") {
+      return res.status(400).json({ error: "New password is required." });
+    }
+    if (confirmPassword !== void 0 && confirmPassword !== newPassword) {
+      return res.status(400).json({
+        error: "Passwords do not match. Please ensure both fields are identical."
+      });
+    }
+    const passwordValidation = validatePassword(newPassword);
+    if (!passwordValidation.isValid) {
+      return res.status(400).json({
+        error: passwordValidation.errors[0] || "Password does not meet the security requirements.",
+        errors: passwordValidation.errors
+      });
+    }
+    const user = await prisma.user.findUnique({
+      where: { id: userId }
+    });
+    if (!user || user.deletedAt !== null) {
+      return res.status(404).json({ error: "Account not found." });
+    }
+    const storedToken = user.resetToken;
+    const tokenExpiry = user.resetTokenExpiry;
+    if (!storedToken) {
+      return res.status(400).json({ error: "No active verification code found. Please request a new code." });
+    }
+    if (tokenExpiry && /* @__PURE__ */ new Date() > new Date(tokenExpiry)) {
+      return res.status(400).json({ error: "Verification code has expired. Please request a new code." });
+    }
+    const challenge = parseVerificationChallenge(storedToken);
+    const codeHashToCheck = challenge ? challenge.codeHash : storedToken;
+    if (challenge && challenge.attempts >= MAX_VERIFICATION_ATTEMPTS) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          resetToken: null,
+          resetTokenExpiry: null
+        }
+      });
+      return res.status(429).json({
+        error: "Too many invalid attempts. Please request a new verification code."
+      });
+    }
+    const isValidToken = verifyOtp(
+      code.trim(),
+      codeHashToCheck,
+      user.id,
+      "PASSWORD_RESET"
+    );
+    if (!isValidToken) {
+      if (challenge) {
+        const { serialized, isLocked } = recordFailedAttempt(challenge);
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            resetToken: isLocked ? null : serialized,
+            resetTokenExpiry: isLocked ? null : tokenExpiry
+          }
+        });
+        if (isLocked) {
+          return res.status(429).json({
+            error: "Too many invalid attempts. Please request a new verification code."
+          });
+        }
+      }
+      return res.status(400).json({ error: "Invalid verification code. Please check and try again." });
+    }
+    const passwordHash = hashPassword(newPassword);
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        password: passwordHash,
+        resetToken: null,
+        resetTokenExpiry: null
+      }
+    });
+    return res.json({
+      success: true,
+      message: "Your password has been updated successfully."
+    });
+  } catch (error) {
+    console.error("Change password error:", error);
+    return res.status(500).json({ error: "Failed to update password." });
+  }
+});
+router2.post("/logout", async (req, res) => {
+  const endpoint = typeof req.body?.endpoint === "string" ? req.body.endpoint.trim() : "";
+  if (req.user?.id && req.user?.companyId && endpoint) {
+    await removeUserPushSubscriptions({
+      companyId: req.user.companyId,
+      userId: req.user.id,
+      endpoint
+    });
+  }
   clearSessionCookies(res);
   res.json({ success: true, message: "Logged out successfully" });
 });
@@ -4331,7 +5651,8 @@ var TaskDescriptionSchema = z.union([
 var TaskCreateSchema = z.object({
   title: z.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters"),
   description: TaskDescriptionSchema,
-  phaseId: z.string().min(1, "Phase is required"),
+  phaseId: z.string().min(1, "Phase is required").nullable().optional(),
+  category: z.string().trim().max(50).nullable().optional(),
   assigneeId: z.string().nullable().optional(),
   assigneeIds: z.array(z.string().min(1)).max(50).optional(),
   priority: z.enum(["Low", "Normal", "High"]).default("Normal"),
@@ -4343,7 +5664,8 @@ var TaskCreateSchema = z.object({
   plannedHours: z.coerce.number().int("Hours must be an integer").min(0, "Min hours is 0").max(999, "Max hours is 999").default(0),
   frequency: TaskFrequencySchema.optional().default("ONE_TIME"),
   dailyHours: z.number().min(0.5).max(24).nullable().optional(),
-  dependsOn: z.string().nullable().optional()
+  dependsOn: z.string().nullable().optional(),
+  isPrivate: z.boolean().optional().default(false)
 }).refine(
   (data) => {
     const rawStart = data.startDate ?? data.plannedStart;
@@ -4362,7 +5684,8 @@ var TaskCreateSchema = z.object({
 var TaskUpdateSchema = z.object({
   title: z.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters").optional(),
   description: TaskDescriptionSchema,
-  phaseId: z.string().min(1, "Phase is required").optional(),
+  phaseId: z.string().min(1, "Phase is required").nullable().optional(),
+  category: z.string().trim().max(50).nullable().optional(),
   assigneeId: z.string().nullable().optional(),
   assigneeIds: z.array(z.string().min(1)).max(50).optional(),
   priority: z.enum(["Low", "Normal", "High"]).optional(),
@@ -4378,7 +5701,8 @@ var TaskUpdateSchema = z.object({
   state: z.enum(["Not started", "In progress", "Blocked", "Completed"]).optional(),
   dependsOn: z.string().nullable().optional(),
   hasRiskFlag: z.boolean().optional(),
-  riskFlagReason: z.string().nullable().optional()
+  riskFlagReason: z.string().nullable().optional(),
+  isPrivate: z.boolean().optional()
 }).refine(
   (data) => {
     const rawStart = data.startDate ?? data.plannedStart;
@@ -4410,7 +5734,8 @@ var BulkTaskItemSchema = z.object({
   plannedHours: z.coerce.number().int("Hours must be an integer").min(0, "Min hours is 0").max(999, "Max hours is 999").optional().default(0),
   frequency: TaskFrequencySchema.optional().default("ONCE"),
   dailyHours: z.number().min(0.5).max(24).nullable().optional(),
-  dependsOn: z.string().nullable().optional()
+  dependsOn: z.string().nullable().optional(),
+  isPrivate: z.boolean().optional().default(false)
 });
 var BulkTaskCreateSchema = z.object({
   tasks: z.array(BulkTaskItemSchema).min(1, "At least 1 task is required.").max(25, "Maximum 25 tasks allowed per bulk request.")
@@ -4679,6 +6004,7 @@ var taskListSelect = {
   phaseId: true,
   title: true,
   description: true,
+  category: true,
   assigneeId: true,
   createdById: true,
   priority: true,
@@ -4692,6 +6018,7 @@ var taskListSelect = {
   state: true,
   dependsOn: true,
   isBaselined: true,
+  isPrivate: true,
   hasRiskFlag: true,
   riskFlagReason: true,
   createdAt: true,
@@ -4736,21 +6063,47 @@ router3.get("/", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const { projectId, phaseId, assigneeId, scope, state, priority, hasRiskFlag, search, sortBy, sortOrder } = req.query;
-    const where = { companyId: req.tenantId };
+    const { projectId, phaseId, assigneeId, scope, state, priority, category, assignedToMe, fromDate, toDate, hasRiskFlag, search, sortBy, sortOrder } = req.query;
+    const standaloneVisibilityOr = [
+      { createdById: user.id },
+      { assigneeId: user.id },
+      ...ctx.allSubordinateIds.length > 0 ? [{ assigneeId: { in: ctx.allSubordinateIds } }] : []
+    ];
+    const canSeeAllStandalone = ctx.isExecutive || ctx.bypassPermissions || ctx.roleRank <= 2;
+    const where = { AND: [buildTaskVisibilityWhere(req.tenantId, user.id)] };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
         return res.status(403).json({ error: "Forbidden: You do not have access to this project." });
       }
       where.phase = { projectId: pId };
+    } else if (scope === "general") {
+      where.phaseId = null;
+      if (!canSeeAllStandalone) {
+        where.AND.push({ OR: standaloneVisibilityOr });
+      }
+    } else if (scope === "project") {
+      where.phaseId = { not: null };
+      if (!ctx.isExecutive) {
+        where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      }
     } else if (!ctx.isExecutive) {
-      where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      where.AND.push({
+        OR: [
+          { phase: { projectId: { in: ctx.authorizedProjectIds } } },
+          canSeeAllStandalone ? { phaseId: null } : { phaseId: null, OR: standaloneVisibilityOr }
+        ]
+      });
     }
     if (phaseId) {
       where.phaseId = String(phaseId);
     }
-    if (scope === "mine") {
+    if (category && typeof category === "string" && category !== "ALL") {
+      where.category = category;
+    }
+    if (assignedToMe === "true") {
+      where.assigneeId = user.id;
+    } else if (scope === "mine") {
       where.assigneeId = user.id;
     } else if (scope === "subordinates") {
       if (ctx.isExecutive) {
@@ -4761,6 +6114,20 @@ router3.get("/", async (req, res) => {
       }
     } else if (assigneeId) {
       where.assigneeId = String(assigneeId);
+    }
+    if (fromDate || toDate) {
+      const createdAtFilter = {};
+      if (typeof fromDate === "string" && fromDate) {
+        const d = new Date(fromDate);
+        if (!isNaN(d.getTime())) createdAtFilter.gte = d;
+      }
+      if (typeof toDate === "string" && toDate) {
+        const d = new Date(toDate);
+        if (!isNaN(d.getTime())) createdAtFilter.lte = d;
+      }
+      if (Object.keys(createdAtFilter).length > 0) {
+        where.createdAt = createdAtFilter;
+      }
     }
     if (state && typeof state === "string" && state !== "ALL") {
       where.state = state;
@@ -4822,18 +6189,44 @@ router3.get("/summary", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    const { projectId, assigneeId, scope } = req.query;
-    const where = { companyId: req.tenantId };
+    const { projectId, assigneeId, scope, category, assignedToMe } = req.query;
+    const standaloneVisibilityOr = [
+      { createdById: user.id },
+      { assigneeId: user.id },
+      ...ctx.allSubordinateIds.length > 0 ? [{ assigneeId: { in: ctx.allSubordinateIds } }] : []
+    ];
+    const canSeeAllStandalone = ctx.isExecutive || ctx.bypassPermissions || ctx.roleRank <= 2;
+    const where = { AND: [buildTaskVisibilityWhere(req.tenantId, user.id)] };
     if (projectId) {
       const pId = String(projectId);
       if (!canViewProject(ctx, pId)) {
         return res.status(403).json({ error: "Forbidden: You do not have access to this project." });
       }
       where.phase = { projectId: pId };
+    } else if (scope === "general") {
+      where.phaseId = null;
+      if (!canSeeAllStandalone) {
+        where.AND.push({ OR: standaloneVisibilityOr });
+      }
+    } else if (scope === "project") {
+      where.phaseId = { not: null };
+      if (!ctx.isExecutive) {
+        where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      }
     } else if (!ctx.isExecutive) {
-      where.phase = { projectId: { in: ctx.authorizedProjectIds } };
+      where.AND.push({
+        OR: [
+          { phase: { projectId: { in: ctx.authorizedProjectIds } } },
+          canSeeAllStandalone ? { phaseId: null } : { phaseId: null, OR: standaloneVisibilityOr }
+        ]
+      });
     }
-    if (scope === "mine") {
+    if (category && typeof category === "string" && category !== "ALL") {
+      where.category = category;
+    }
+    if (assignedToMe === "true") {
+      where.assigneeId = user.id;
+    } else if (scope === "mine") {
       where.assigneeId = user.id;
     } else if (scope === "subordinates") {
       if (ctx.isExecutive) {
@@ -4907,6 +6300,7 @@ router3.get("/:id", async (req, res) => {
         phaseId: true,
         title: true,
         assigneeId: true,
+        createdById: true,
         priority: true,
         plannedStart: true,
         plannedEnd: true,
@@ -4915,6 +6309,7 @@ router3.get("/:id", async (req, res) => {
         state: true,
         dependsOn: true,
         isBaselined: true,
+        isPrivate: true,
         hasRiskFlag: true,
         riskFlagReason: true,
         createdAt: true,
@@ -4973,7 +6368,7 @@ router3.get("/:id", async (req, res) => {
         }
       }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canViewTask(ctx, task)) {
@@ -5003,30 +6398,37 @@ router3.post("/", async (req, res) => {
       return res.status(400).json({ error: validation.error.issues[0]?.message || "Invalid input" });
     }
     const companyId = req.tenantId;
-    const phase = await prisma.phase.findFirst({
-      where: { id: validation.data.phaseId, project: { companyId } },
+    const rawPhaseId = validation.data.phaseId ? String(validation.data.phaseId).trim() : null;
+    const phase = rawPhaseId ? await prisma.phase.findFirst({
+      where: { id: rawPhaseId, project: { companyId } },
       include: { project: true }
-    });
-    if (!phase) {
+    }) : null;
+    if (rawPhaseId && !phase) {
       return res.status(404).json({ error: "Phase does not exist." });
     }
-    if (!canViewProject(ctx, phase.projectId)) {
+    if (phase && !canViewProject(ctx, phase.projectId)) {
       return res.status(403).json({
         error: "Forbidden: You must have access to this project to create tasks."
       });
     }
-    const isPostBaseline = !!phase.project.baselineId;
-    const canAssignOthers = canAssignProjectTasks(ctx, phase.project);
+    const isPostBaseline = phase ? !!phase.project.baselineId : false;
+    const canAssignOthers = phase ? canAssignProjectTasks(ctx, phase.project) : ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2 || ctx.allSubordinateIds.length > 0;
     const rawIds = validation.data.assigneeIds && validation.data.assigneeIds.length > 0 ? validation.data.assigneeIds : validation.data.assigneeId ? [validation.data.assigneeId] : [];
     const dedupedIds = Array.from(new Set(rawIds.filter(Boolean)));
+    const isPrivate = Boolean(validation.data.isPrivate);
     let targetAssigneeIds;
-    if (!canAssignOthers) {
+    if (isPrivate) {
+      targetAssigneeIds = [ctx.userId];
+    } else if (!canAssignOthers) {
       if (dedupedIds.some((id) => id !== ctx.userId) || dedupedIds.length > 1) {
         return res.status(403).json({ error: "You can only create tasks assigned to yourself" });
       }
       targetAssigneeIds = [ctx.userId];
     } else {
-      targetAssigneeIds = dedupedIds.length > 0 ? dedupedIds : [null];
+      if (dedupedIds.length === 0) {
+        return res.status(400).json({ error: "Please select at least one assignee for the task." });
+      }
+      targetAssigneeIds = dedupedIds;
     }
     const frequency = normalizeTaskFrequency(validation.data.frequency);
     const parsedStart = parseTaskDate(validation.data.startDate ?? validation.data.plannedStart);
@@ -5079,16 +6481,23 @@ router3.post("/", async (req, res) => {
       }
     }
     if (validation.data.dependsOn) {
+      const depWhere = {
+        id: validation.data.dependsOn,
+        ...buildTaskVisibilityWhere(companyId, user.id)
+      };
+      if (phase) {
+        depWhere.phase = { projectId: phase.projectId };
+      } else {
+        depWhere.phaseId = null;
+      }
       const depTask = await prisma.task.findFirst({
-        where: {
-          id: validation.data.dependsOn,
-          companyId,
-          phase: { projectId: phase.projectId }
-        },
+        where: depWhere,
         select: { id: true }
       });
       if (!depTask) {
-        return res.status(400).json({ error: "Blocking dependency task does not exist in this project." });
+        return res.status(400).json({
+          error: phase ? "Blocking dependency task does not exist in this project." : "Blocking dependency task does not exist."
+        });
       }
     }
     const createdTasks = await prisma.$transaction(async (tx) => {
@@ -5097,9 +6506,10 @@ router3.post("/", async (req, res) => {
         const t = await tx.task.create({
           data: {
             companyId,
-            phaseId: validation.data.phaseId,
+            phaseId: phase ? phase.id : null,
             title: validation.data.title,
             description: validation.data.description ?? null,
+            category: validation.data.category ?? (phase ? null : "General"),
             assigneeId: targetAssigneeId,
             createdById: ctx.userId,
             priority: validation.data.priority,
@@ -5109,17 +6519,26 @@ router3.post("/", async (req, res) => {
             frequency,
             dailyHours,
             dependsOn: validation.data.dependsOn || null,
-            isBaselined: !isPostBaseline,
+            isBaselined: phase ? !isPostBaseline : false,
+            isPrivate,
             state: "Not started"
           },
           include: {
             assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
             createdBy: { select: { id: true, name: true } },
-            qualityChecks: true
+            qualityChecks: true,
+            phase: {
+              select: {
+                id: true,
+                name: true,
+                projectId: true,
+                project: { select: { id: true, name: true } }
+              }
+            }
           }
         });
         created.push(t);
-        if (isPostBaseline) {
+        if (phase && isPostBaseline && !isPrivate) {
           await tx.changeLogEntry.create({
             data: {
               projectId: phase.projectId,
@@ -5138,103 +6557,167 @@ router3.post("/", async (req, res) => {
           });
         }
       }
-      for (const assigneeUserId of nonNullAssigneeIds) {
-        await tx.projectMembership.upsert({
-          where: {
-            projectId_userId: {
+      if (phase) {
+        for (const assigneeUserId of nonNullAssigneeIds) {
+          await tx.projectMembership.upsert({
+            where: {
+              projectId_userId: {
+                projectId: phase.projectId,
+                userId: assigneeUserId
+              }
+            },
+            update: {},
+            create: {
               projectId: phase.projectId,
-              userId: assigneeUserId
+              userId: assigneeUserId,
+              role: "Member"
             }
-          },
-          update: {},
-          create: {
-            projectId: phase.projectId,
-            userId: assigneeUserId,
-            role: "Member"
-          }
-        });
+          });
+        }
       }
       return created;
     });
-    const assignedTasks = createdTasks.filter((t) => t.assigneeId && t.assigneeId !== ctx.userId);
+    const assignedTasks = createdTasks.filter((t) => !t.isPrivate && t.assigneeId && t.assigneeId !== ctx.userId);
     for (const t of assignedTasks) {
-      try {
-        await createNotification({
-          companyId,
-          userId: t.assigneeId,
-          projectId: phase.projectId,
-          title: "New Task Assigned",
-          message: `You were assigned: "${t.title}" (${t.plannedHours} hrs planned)`,
-          type: "task_assignment",
-          linkUrl: `/projects/${phase.projectId}`
+      const isGeneral = !phase;
+      const bodyMessage = isGeneral ? `You were assigned: "${t.title}" (${t.category || "General Tasks"}${t.plannedHours ? `, ${t.plannedHours} hrs planned` : ""})` : `You were assigned: "${t.title}" (${t.plannedHours} hrs planned)`;
+      void createNotification({
+        companyId,
+        userId: t.assigneeId,
+        projectId: phase ? phase.projectId : void 0,
+        title: isGeneral ? "New General Task Assigned" : "New Task Assigned",
+        message: bodyMessage,
+        type: "task_assignment",
+        linkUrl: phase ? `/projects/${phase.projectId}` : "/general-tasks"
+      }).catch((notifyErr) => {
+        console.error("[Tasks] Failed to send assignment notification:", notifyErr);
+      });
+      if (t.assignee?.email) {
+        void sendTaskAssignmentEmail({
+          to: t.assignee.email,
+          assigneeName: t.assignee.name,
+          assignerName: user.name,
+          projectName: phase ? phase.project.name : null,
+          isGeneralTask: isGeneral,
+          category: t.category,
+          description: t.description,
+          ctaPath: phase ? `/projects/${phase.projectId}` : "/general-tasks",
+          taskTitle: t.title,
+          priority: t.priority,
+          plannedStart: t.plannedStart,
+          plannedEnd: t.plannedEnd,
+          plannedHours: t.plannedHours,
+          frequency: t.frequency,
+          dailyHours: t.dailyHours
+        }).catch((err) => {
+          console.error(isGeneral ? "[GeneralTask Email Failed]" : "[Tasks] Assignment email failed:", err);
         });
-        if (t.assignee?.email) {
-          await sendTaskAssignmentEmail({
-            to: t.assignee.email,
-            assigneeName: t.assignee.name,
-            assignerName: user.name,
-            projectName: phase.project.name,
-            taskTitle: t.title,
-            priority: t.priority,
-            plannedStart: t.plannedStart,
-            plannedEnd: t.plannedEnd,
-            plannedHours: t.plannedHours,
-            frequency: t.frequency,
-            dailyHours: t.dailyHours
-          });
-        }
-      } catch (notifyErr) {
-        console.error("[Tasks] Failed to send assignment notification/email:", notifyErr);
       }
     }
-    const selfTasks = createdTasks.filter((t) => t.assigneeId === ctx.userId);
+    const selfTasks = createdTasks.filter(
+      (t) => phase ? !t.isPrivate && t.assigneeId === ctx.userId : !t.isPrivate && (!t.assigneeId || t.assigneeId === ctx.userId)
+    );
     if (selfTasks.length > 0) {
       try {
-        const [memberships, projectOwner] = await Promise.all([
-          prisma.projectMembership.findMany({
-            where: { projectId: phase.projectId },
-            include: {
-              user: {
-                select: {
-                  id: true,
-                  role: true,
-                  roleDefinition: { select: { rank: true } }
+        const selfTask = selfTasks[0];
+        if (phase) {
+          const [memberships, projectOwner] = await Promise.all([
+            prisma.projectMembership.findMany({
+              where: { projectId: phase.projectId },
+              include: {
+                user: {
+                  select: {
+                    id: true,
+                    role: true,
+                    roleDefinition: { select: { rank: true } }
+                  }
                 }
               }
+            }),
+            prisma.user.findUnique({
+              where: { id: phase.project.ownerId },
+              select: {
+                id: true,
+                role: true,
+                roleDefinition: { select: { rank: true } }
+              }
+            })
+          ]);
+          const candidateMap = /* @__PURE__ */ new Map();
+          if (projectOwner) candidateMap.set(projectOwner.id, projectOwner);
+          for (const m of memberships) {
+            if (m.user) candidateMap.set(m.user.id, m.user);
+          }
+          for (const [memberId, memberUser] of candidateMap.entries()) {
+            if (memberId === ctx.userId) continue;
+            const memberRank = resolveEffectiveRank(memberUser);
+            if (memberRank < ctx.roleRank) {
+              void createNotification({
+                companyId,
+                userId: memberId,
+                projectId: phase.projectId,
+                title: "New Self-Assigned Task",
+                message: `${user.name} created a self-assigned task "${selfTask.title}" in ${phase.project.name}.`,
+                type: "self_task_created",
+                linkUrl: `/projects/${phase.projectId}`
+              }).catch((err) => {
+                console.error("[Tasks] Self-task notification failed:", err);
+              });
             }
-          }),
-          prisma.user.findUnique({
-            where: { id: phase.project.ownerId },
-            select: {
-              id: true,
-              role: true,
-              roleDefinition: { select: { rank: true } }
-            }
-          })
-        ]);
-        const candidateMap = /* @__PURE__ */ new Map();
-        if (projectOwner) candidateMap.set(projectOwner.id, projectOwner);
-        for (const m of memberships) {
-          if (m.user) candidateMap.set(m.user.id, m.user);
-        }
-        const selfTask = selfTasks[0];
-        for (const [memberId, memberUser] of candidateMap.entries()) {
-          if (memberId === ctx.userId) continue;
-          const memberRank = resolveEffectiveRank(memberUser);
-          if (memberRank < ctx.roleRank) {
-            await createNotification({
+          }
+        } else {
+          const selfUserRecord = await prisma.user.findUnique({
+            where: { id: ctx.userId },
+            select: { managerId: true }
+          });
+          const [managerUser, leadershipUsers] = await Promise.all([
+            selfUserRecord?.managerId ? prisma.user.findFirst({
+              where: { id: selfUserRecord.managerId, companyId, deletedAt: null },
+              select: { id: true }
+            }) : Promise.resolve(null),
+            prisma.user.findMany({
+              where: {
+                companyId,
+                deletedAt: null,
+                OR: [
+                  { role: { in: ["CEO", "CTO"], mode: "insensitive" } },
+                  {
+                    roleDefinition: {
+                      isActive: true,
+                      isSuperAdmin: false,
+                      name: { in: ["CEO", "CTO"], mode: "insensitive" }
+                    }
+                  }
+                ]
+              },
+              select: { id: true }
+            })
+          ]);
+          const recipientIds = /* @__PURE__ */ new Set();
+          if (managerUser) {
+            recipientIds.add(managerUser.id);
+          }
+          for (const leader of leadershipUsers) {
+            recipientIds.add(leader.id);
+          }
+          recipientIds.delete(ctx.userId);
+          const body = `${user.name} added a general task: "${selfTask.title}" (${selfTask.category || "General Tasks"}${selfTask.plannedHours ? `, ${selfTask.plannedHours} hrs` : ""})`;
+          for (const recipientId of recipientIds) {
+            void createNotification({
               companyId,
-              userId: memberId,
-              projectId: phase.projectId,
-              title: "New Self-Assigned Task",
-              message: `${user.name} created a self-assigned task "${selfTask.title}" in ${phase.project.name}.`,
+              userId: recipientId,
+              title: "General Task Added",
+              message: body,
               type: "self_task_created",
-              linkUrl: `/projects/${phase.projectId}`
+              linkUrl: "/general-tasks",
+              isPush: true
+            }).catch((err) => {
+              console.error("[GeneralTask Notification Failed]", err);
             });
           }
         }
       } catch (notifyErr) {
-        console.error("[Tasks] Failed to notify higher-ranked members for self-task:", notifyErr);
+        console.error("[Tasks] Failed to notify leadership/manager for self-task:", notifyErr);
       }
     }
     res.status(201).json({
@@ -5258,7 +6741,7 @@ router3.patch("/:id", async (req, res) => {
       where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canUpdateTask(ctx, task)) {
@@ -5287,7 +6770,7 @@ router3.patch("/:id", async (req, res) => {
     delete data.endDate;
     delete data.dueDate;
     delete data.assigneeIds;
-    let effectiveProjectId = task.phase.projectId;
+    let effectiveProjectId = task.phase?.projectId ?? null;
     if (data.phaseId && data.phaseId !== task.phaseId) {
       const targetPhase = await prisma.phase.findFirst({
         where: { id: String(data.phaseId), project: { companyId } },
@@ -5296,7 +6779,7 @@ router3.patch("/:id", async (req, res) => {
       if (!targetPhase) {
         return res.status(400).json({ error: "Target phase does not belong to this company." });
       }
-      if (targetPhase.projectId !== task.phase.projectId) {
+      if (task.phase && targetPhase.projectId !== task.phase.projectId) {
         return res.status(403).json({ error: "Moving tasks across projects is not permitted." });
       }
       effectiveProjectId = targetPhase.projectId;
@@ -5306,20 +6789,35 @@ router3.patch("/:id", async (req, res) => {
       if (depId === task.id) {
         return res.status(400).json({ error: "A task cannot depend on itself." });
       }
+      const depWhere = {
+        id: depId,
+        ...buildTaskVisibilityWhere(companyId, user.id)
+      };
+      if (effectiveProjectId) {
+        depWhere.phase = { projectId: effectiveProjectId };
+      } else {
+        depWhere.phaseId = null;
+      }
       const depTask = await prisma.task.findFirst({
-        where: {
-          id: depId,
-          companyId,
-          phase: { projectId: effectiveProjectId }
-        },
+        where: depWhere,
         select: { id: true }
       });
       if (!depTask) {
-        return res.status(400).json({ error: "Blocking dependency task does not exist in this project." });
+        return res.status(400).json({ error: "Blocking dependency task does not exist in this scope." });
       }
       data.dependsOn = depId;
     }
-    if (incomingAssigneeIds !== void 0) {
+    if (data.isPrivate !== void 0 && data.isPrivate !== task.isPrivate) {
+      if (task.createdById !== user.id) {
+        return res.status(403).json({ error: "Forbidden: Only the task creator can change private visibility." });
+      }
+      if (data.isPrivate === true) {
+        data.assigneeId = user.id;
+      }
+    } else if (task.isPrivate && (data.assigneeId !== void 0 || incomingAssigneeIds !== void 0)) {
+      data.assigneeId = user.id;
+    }
+    if (incomingAssigneeIds !== void 0 && !data.isPrivate && !task.isPrivate) {
       data.assigneeId = incomingAssigneeIds.length > 0 ? incomingAssigneeIds[0] : null;
     }
     if (parsedStart.date) data.plannedStart = parsedStart.date;
@@ -5334,9 +6832,10 @@ router3.patch("/:id", async (req, res) => {
     }
     const isChangingAssignees = data.assigneeId !== void 0 && data.assigneeId !== task.assigneeId || incomingAssigneeIds !== void 0 && incomingAssigneeIds.length > 1;
     if (isChangingAssignees) {
-      if (!canAssignProjectTasks(ctx, task.phase.project)) {
+      const canReassign = task.phase?.project ? canAssignProjectTasks(ctx, task.phase.project) : ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2 || ctx.allSubordinateIds.length > 0;
+      if (!canReassign) {
         return res.status(403).json({
-          error: "Forbidden: Only authorized project managers or executives can reassign tasks."
+          error: "Forbidden: Only authorized managers or executives can reassign tasks."
         });
       }
     }
@@ -5357,7 +6856,8 @@ router3.patch("/:id", async (req, res) => {
         return res.status(400).json({ error: completionCheck.reason });
       }
     }
-    const allTargetAssigneeIds = incomingAssigneeIds && incomingAssigneeIds.length > 0 ? incomingAssigneeIds : data.assigneeId ? [data.assigneeId] : [];
+    const effectiveIsPrivate = data.isPrivate !== void 0 ? Boolean(data.isPrivate) : task.isPrivate;
+    const allTargetAssigneeIds = effectiveIsPrivate ? [user.id] : incomingAssigneeIds && incomingAssigneeIds.length > 0 ? incomingAssigneeIds : data.assigneeId ? [data.assigneeId] : [];
     if (allTargetAssigneeIds.length > 0) {
       const validAssignees = await prisma.user.findMany({
         where: { id: { in: allTargetAssigneeIds }, companyId, deletedAt: null },
@@ -5393,7 +6893,7 @@ router3.patch("/:id", async (req, res) => {
         where: { id: task.id },
         data,
         include: {
-          assignee: { select: { id: true, name: true, avatarUrl: true } },
+          assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
           createdBy: { select: { id: true, name: true } },
           qualityChecks: true
         }
@@ -5426,24 +6926,71 @@ router3.patch("/:id", async (req, res) => {
         });
         extraCreated.push(created);
       }
-      for (const uid of allTargetAssigneeIds) {
-        await tx.projectMembership.upsert({
-          where: {
-            projectId_userId: {
+      if (task.phase?.project) {
+        for (const uid of allTargetAssigneeIds) {
+          await tx.projectMembership.upsert({
+            where: {
+              projectId_userId: {
+                projectId: task.phase.project.id,
+                userId: uid
+              }
+            },
+            update: {},
+            create: {
               projectId: task.phase.project.id,
-              userId: uid
+              userId: uid,
+              role: "Member"
             }
-          },
-          update: {},
-          create: {
-            projectId: task.phase.project.id,
-            userId: uid,
-            role: "Member"
-          }
-        });
+          });
+        }
       }
       return { updated: updatedTask, createdTasks: extraCreated };
     });
+    const reassignedTargets = [];
+    if (!updated.isPrivate && updated.assigneeId && updated.assigneeId !== task.assigneeId && updated.assigneeId !== ctx.userId) {
+      reassignedTargets.push(updated);
+    }
+    for (const extra of createdTasks) {
+      if (!extra.isPrivate && extra.assigneeId && extra.assigneeId !== ctx.userId) {
+        reassignedTargets.push(extra);
+      }
+    }
+    for (const t of reassignedTargets) {
+      const isGeneral = !task.phase?.project;
+      const bodyMessage = isGeneral ? `You were assigned: "${t.title}" (${t.category || "General Tasks"}${t.plannedHours ? `, ${t.plannedHours} hrs planned` : ""})` : `${user.name} assigned you: "${t.title}" (${t.plannedHours} hrs planned)`;
+      void createNotification({
+        companyId,
+        userId: t.assigneeId,
+        projectId: task.phase?.project?.id,
+        title: isGeneral ? "New General Task Assigned" : "Task Assigned to You",
+        message: bodyMessage,
+        type: "task_assignment",
+        linkUrl: task.phase?.project ? `/projects/${task.phase.project.id}` : "/general-tasks"
+      }).catch((notifyErr) => {
+        console.error("[Tasks] Failed to notify on task reassignment:", notifyErr);
+      });
+      if (t.assignee?.email) {
+        void sendTaskAssignmentEmail({
+          to: t.assignee.email,
+          assigneeName: t.assignee.name,
+          assignerName: user.name,
+          projectName: task.phase?.project?.name || null,
+          isGeneralTask: isGeneral,
+          category: t.category,
+          description: t.description,
+          ctaPath: task.phase?.project ? `/projects/${task.phase.project.id}` : "/general-tasks",
+          taskTitle: t.title,
+          priority: t.priority,
+          plannedStart: t.plannedStart,
+          plannedEnd: t.plannedEnd,
+          plannedHours: t.plannedHours,
+          frequency: t.frequency,
+          dailyHours: t.dailyHours
+        }).catch((err) => {
+          console.error(isGeneral ? "[GeneralTask Email Failed]" : "[Tasks] Reassignment email failed:", err);
+        });
+      }
+    }
     res.json({ ...updated, createdTasks });
   } catch (error) {
     console.error("Failed to update task:", error);
@@ -5496,7 +7043,7 @@ router3.post("/:id/state", async (req, res) => {
       where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canUpdateTask(ctx, task)) {
@@ -5519,6 +7066,21 @@ router3.post("/:id/state", async (req, res) => {
         qualityChecks: true
       }
     });
+    if (!task.isPrivate && task.createdById && task.createdById !== user.id && (state === "Blocked" || state === "Completed") && task.state !== state) {
+      try {
+        await createNotification({
+          companyId: req.tenantId,
+          userId: task.createdById,
+          projectId: task.phase?.project?.id,
+          title: state === "Blocked" ? "Task Marked Blocked" : "Task Completed",
+          message: `${user.name} marked "${task.title}" as ${state}.`,
+          type: state === "Blocked" ? "task_blocked" : "task_assignment",
+          linkUrl: task.phase?.project ? `/projects/${task.phase.project.id}` : "/general-tasks"
+        });
+      } catch (notifyErr) {
+        console.error("[Tasks] Failed to notify on state change:", notifyErr);
+      }
+    }
     res.json(updated);
   } catch (error) {
     res.status(500).json({ error: "Failed to update task state" });
@@ -5535,7 +7097,7 @@ router3.post("/:id/daily-toggle", async (req, res) => {
       where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canUpdateTask(ctx, task)) {
@@ -5603,7 +7165,7 @@ router3.post("/:id/risk-flag", async (req, res) => {
       where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canViewProject(ctx, task.phase.projectId)) {
@@ -5662,7 +7224,7 @@ router3.delete("/:id/risk-flag", async (req, res) => {
       where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canViewProject(ctx, task.phase.projectId)) {
@@ -5700,7 +7262,7 @@ router3.post("/:id/quality-checks", async (req, res) => {
       where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canUpdateTask(ctx, task)) {
@@ -5770,7 +7332,7 @@ router3.delete("/:id", async (req, res) => {
       where: { id: req.params.id, companyId: req.tenantId },
       include: { phase: { include: { project: true } } }
     });
-    if (!task) {
+    if (!task || !canAccessPrivateTask(task, user.id)) {
       return res.status(404).json({ error: "Task not found" });
     }
     if (!canDeleteTask(ctx, task)) {
@@ -5785,8 +7347,8 @@ router3.delete("/:id", async (req, res) => {
     await prisma.qualityCheck.deleteMany({
       where: { taskId: task.id }
     });
-    const isProjectBaselined = !!task.phase.project.baselineId;
-    if (isProjectBaselined || task.isBaselined) {
+    const isProjectBaselined = !!task.phase?.project?.baselineId;
+    if (task.phase && (isProjectBaselined || task.isBaselined) && !task.isPrivate) {
       await prisma.changeLogEntry.create({
         data: {
           projectId: task.phase.projectId,
@@ -5912,8 +7474,11 @@ async function handleBulkCreatePhaseTasks(req, res) {
       }
       const rawIds = item.assigneeIds && item.assigneeIds.length > 0 ? item.assigneeIds : item.assigneeId ? [item.assigneeId] : [];
       const dedupedIds = Array.from(new Set(rawIds.filter(Boolean)));
+      const isPrivate = Boolean(item.isPrivate);
       let targetAssigneeIds;
-      if (!canAssignOthers) {
+      if (isPrivate) {
+        targetAssigneeIds = [ctx.userId];
+      } else if (!canAssignOthers) {
         if (dedupedIds.some((id) => id !== ctx.userId) || dedupedIds.length > 1) {
           rowErrors.push({
             rowIndex: i,
@@ -5968,6 +7533,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
         frequency,
         dailyHours,
         dependsOn: item.dependsOn || null,
+        isPrivate,
         targetAssigneeIds
       });
     }
@@ -5980,7 +7546,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
       const validDeps = await prisma.task.findMany({
         where: {
           id: { in: requestedDepIds },
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           phase: { projectId: phase.projectId }
         },
         select: { id: true }
@@ -6038,6 +7604,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
               dailyHours: row.dailyHours,
               dependsOn: row.dependsOn,
               isBaselined: !isPostBaseline,
+              isPrivate: row.isPrivate,
               state: "Not started"
             },
             include: {
@@ -6046,7 +7613,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
             }
           });
           created.push(t);
-          if (isPostBaseline) {
+          if (isPostBaseline && !row.isPrivate) {
             await tx.changeLogEntry.create({
               data: {
                 projectId: phase.projectId,
@@ -6084,7 +7651,7 @@ async function handleBulkCreatePhaseTasks(req, res) {
       }
       return created;
     });
-    const assignedTasks = createdTasks.filter((t) => t.assigneeId && t.assigneeId !== ctx.userId);
+    const assignedTasks = createdTasks.filter((t) => !t.isPrivate && t.assigneeId && t.assigneeId !== ctx.userId);
     for (const t of assignedTasks) {
       try {
         await createNotification({
@@ -6446,6 +8013,7 @@ router4.get("/", requireAuth, async (req, res) => {
             plannedEnd: true,
             order: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId, user.id),
               select: {
                 id: true,
                 state: true,
@@ -6752,6 +8320,7 @@ router4.get("/:id", requireAuth, async (req, res) => {
           orderBy: { order: "asc" },
           include: {
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId, user.id),
               include: {
                 assignee: {
                   select: {
@@ -6852,6 +8421,7 @@ router4.get("/:id/summary", requireAuth, async (req, res) => {
             plannedStart: true,
             plannedEnd: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId, user.id),
               select: {
                 id: true,
                 state: true,
@@ -7079,6 +8649,7 @@ router4.patch("/:id", requireAuth, async (req, res) => {
           orderBy: { order: "asc" },
           include: {
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId, user.id),
               include: {
                 assignee: { select: { id: true, name: true, avatarUrl: true } },
                 qualityChecks: true
@@ -7875,6 +9446,30 @@ router5.post("/phases/:id/archive", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to archive phase" });
   }
 });
+router5.post("/phases/:id/unarchive", requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const user = req.user;
+    const ctx = await getUserHierarchyContext(user.id);
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId } },
+      include: { project: true }
+    });
+    if (!phase) {
+      return res.status(404).json({ error: "Phase not found" });
+    }
+    if (!canManageProject(ctx, phase.project)) {
+      return res.status(403).json({ error: "Forbidden: You can only unarchive phases on projects you own or manage." });
+    }
+    const updated = await prisma.phase.update({
+      where: { id },
+      data: { isArchived: false }
+    });
+    res.json({ message: "Phase unarchived successfully", phase: updated });
+  } catch (error) {
+    res.status(500).json({ error: "Failed to unarchive phase" });
+  }
+});
 router5.delete("/phases/:id", requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -7913,7 +9508,7 @@ import multer2 from "multer";
 init_authorizationService();
 
 // server/services/evidenceService.ts
-import crypto3 from "crypto";
+import crypto6 from "crypto";
 import path3 from "path";
 
 // server/services/s3Service.ts
@@ -7921,7 +9516,7 @@ import fs from "fs";
 import path2 from "path";
 import { v2 as cloudinary2 } from "cloudinary";
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
-var MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024;
+var MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set(["pdf", "xlsx", "docx", "dwg", "png", "jpg", "jpeg"]);
 var isVercel = !!process.env.VERCEL;
 var LOCAL_S3_DIR = isVercel ? path2.join("/tmp", "storage", "s3") : path2.join(process.cwd(), "storage", "s3");
@@ -8189,8 +9784,8 @@ async function deleteFromS3(key) {
 }
 
 // server/services/evidenceService.ts
-var MAX_EVIDENCE_FILE_SIZE_BYTES = 15 * 1024 * 1024;
-var MAX_EVIDENCE_ATTACHMENTS = 10;
+var MAX_EVIDENCE_FILE_SIZE_BYTES = 5 * 1024 * 1024;
+var MAX_EVIDENCE_ATTACHMENTS = 5;
 var ALLOWED_IMAGE_EXTENSIONS = /* @__PURE__ */ new Set(["png", "jpg", "jpeg", "webp"]);
 var ALLOWED_DOCUMENT_EXTENSIONS = /* @__PURE__ */ new Set(["pdf", "txt", "doc", "docx", "xls", "xlsx"]);
 var ALLOWED_EXTENSIONS2 = /* @__PURE__ */ new Set([
@@ -8284,7 +9879,7 @@ function validateEvidenceFile(file) {
     const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
     return {
       valid: false,
-      error: `File "${file.originalname}" (${sizeMb} MB) exceeds the maximum allowed size of 15 MB.`,
+      error: `File "${file.originalname}" (${sizeMb} MB) exceeds the maximum allowed size of 5 MB.`,
       extension: "",
       mimeType: "",
       fileType: "DOCUMENT"
@@ -8340,7 +9935,7 @@ function generateEvidenceStorageKey(tenantId, projectId, originalName, ext) {
   const baseName = path3.basename(originalName, path3.extname(originalName)).replace(/[^a-zA-Z0-9_-]/g, "_").substring(0, 50);
   const safeTenantId = String(tenantId).replace(/[^a-zA-Z0-9_-]/g, "_");
   const safeProjectId = projectId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const uniqueToken = crypto3.randomUUID();
+  const uniqueToken = crypto6.randomUUID();
   const timestamp = Date.now();
   return `tenants/${safeTenantId}/issues/${safeProjectId}/${timestamp}-${uniqueToken}-${baseName}.${ext}`;
 }
@@ -8363,6 +9958,322 @@ async function cleanupEvidenceFiles(s3Keys) {
       }
     })
   );
+}
+
+// server/services/issueExportService.ts
+import ExcelJS from "exceljs";
+function sanitizeExcelCell(value) {
+  if (value === null || value === void 0) return "";
+  const str = String(value);
+  const trimmed = str.trimStart();
+  if (trimmed.length > 0 && /^[=+\-@]/.test(trimmed)) {
+    return `'${str}`;
+  }
+  return str;
+}
+function resolveAttachmentAbsoluteUrl(issueId, attachmentIdOrUrl, baseUrl) {
+  if (/^https?:\/\//i.test(attachmentIdOrUrl)) {
+    return attachmentIdOrUrl;
+  }
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  if (attachmentIdOrUrl.startsWith("/")) {
+    return `${normalizedBase}${attachmentIdOrUrl}`;
+  }
+  return `${normalizedBase}/api/issues/${encodeURIComponent(issueId)}/attachments/${encodeURIComponent(attachmentIdOrUrl)}`;
+}
+function classifyFileType(att) {
+  const mime = (att.mimeType || "").toLowerCase();
+  const type = (att.fileType || "").toLowerCase();
+  const name = (att.fileName || "").toLowerCase();
+  if (mime.includes("pdf") || type === "pdf" || name.endsWith(".pdf")) return "PDF";
+  if (mime.startsWith("image/") || type === "image" || /\.(png|jpe?g|webp|gif|bmp)$/i.test(name)) {
+    return "Image";
+  }
+  return "File";
+}
+function formatExcelDate(dt) {
+  if (!dt) return "\u2014";
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return "\u2014";
+  return d.toISOString().slice(0, 16).replace("T", " ");
+}
+var BORDER_THIN = {
+  style: "thin",
+  color: { argb: "FFE5D6C9" }
+};
+var CELL_BORDERS = {
+  top: BORDER_THIN,
+  bottom: BORDER_THIN,
+  left: BORDER_THIN,
+  right: BORDER_THIN
+};
+function solidFill(argb) {
+  return {
+    type: "pattern",
+    pattern: "solid",
+    fgColor: { argb }
+  };
+}
+function styleHeaderRow(row, colCount, centeredCols) {
+  row.height = 28;
+  row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+    if (colNumber > colCount) return;
+    cell.fill = solidFill("FF6A0D2A");
+    cell.font = {
+      bold: true,
+      color: { argb: "FFFFFFFF" },
+      size: 11,
+      name: "Calibri"
+    };
+    cell.alignment = {
+      vertical: "middle",
+      horizontal: centeredCols.has(colNumber) ? "center" : "left",
+      wrapText: true
+    };
+    cell.border = CELL_BORDERS;
+  });
+}
+function styleBaseBodyRow(row, colCount, isOddRow, minHeight = 22) {
+  if (!row.height || row.height < minHeight) {
+    row.height = minHeight;
+  }
+  const zebraArgb = isOddRow ? "FFFAF6F2" : "FFFFFFFF";
+  row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+    if (colNumber > colCount) return;
+    cell.fill = solidFill(zebraArgb);
+    cell.font = {
+      size: 10,
+      color: { argb: "FF1F2937" },
+      name: "Calibri"
+    };
+    cell.alignment = {
+      vertical: "middle",
+      horizontal: "left"
+    };
+    cell.border = CELL_BORDERS;
+  });
+}
+function getStatusStyle(status) {
+  const normalized = status.trim().toLowerCase();
+  if (normalized === "open" || normalized === "active") {
+    return { fillArgb: "FFFFEDD5", fontArgb: "FF9A3412" };
+  }
+  if (normalized === "in progress" || normalized === "in_progress") {
+    return { fillArgb: "FFDBEAFE", fontArgb: "FF1E40AF" };
+  }
+  if (normalized === "pending verification" || normalized === "pending_verification") {
+    return { fillArgb: "FFE0E7FF", fontArgb: "FF3730A3" };
+  }
+  if (normalized === "resolved" || normalized === "closed") {
+    return { fillArgb: "FFDCFCE7", fontArgb: "FF166534" };
+  }
+  return null;
+}
+function getSeverityStyle(severity) {
+  const normalized = severity.trim().toLowerCase();
+  if (normalized === "critical") {
+    return { fillArgb: "FFFEE2E2", fontArgb: "FF991B1B" };
+  }
+  if (normalized === "major") {
+    return { fillArgb: "FFFEF3C7", fontArgb: "FF92400E" };
+  }
+  if (normalized === "minor") {
+    return { fillArgb: "FFE0F2FE", fontArgb: "FF075985" };
+  }
+  return null;
+}
+async function buildIssuesWorkbook(issues, baseUrl) {
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "Project Management Workspace";
+  workbook.created = /* @__PURE__ */ new Date();
+  const issuesSheet = workbook.addWorksheet("Issues", {
+    views: [{ state: "frozen", ySplit: 1 }]
+  });
+  issuesSheet.columns = [
+    { header: "Sr. No.", key: "srNo", width: 8 },
+    { header: "Project", key: "project", width: 26 },
+    { header: "Sub-Project", key: "subProject", width: 20 },
+    { header: "Title", key: "title", width: 34 },
+    { header: "Description", key: "description", width: 48 },
+    { header: "Status", key: "state", width: 15 },
+    { header: "Severity", key: "severity", width: 14 },
+    { header: "Reported By", key: "reporter", width: 22 },
+    { header: "Assigned To", key: "assignee", width: 22 },
+    { header: "Created Date", key: "raisedAt", width: 19 },
+    { header: "Resolved Date", key: "closedAt", width: 19 },
+    { header: "Attachment Link", key: "attachmentLink", width: 38 },
+    { header: "Attachment Count", key: "attachmentCount", width: 16 }
+  ];
+  styleHeaderRow(issuesSheet.getRow(1), 13, /* @__PURE__ */ new Set([1, 6, 7, 10, 11, 13]));
+  issuesSheet.autoFilter = {
+    from: { row: 1, column: 1 },
+    to: { row: 1, column: 13 }
+  };
+  const allAttachmentRows = [];
+  issues.forEach((issue, index) => {
+    const srNo = index + 1;
+    const descriptionParts = [issue.detail];
+    if (issue.stepsToReproduce) {
+      descriptionParts.push(`Steps: ${issue.stepsToReproduce}`);
+    }
+    if (issue.reopenComment) {
+      descriptionParts.push(`Reopen note: ${issue.reopenComment}`);
+    }
+    const combinedDescription = descriptionParts.filter(Boolean).join("\n");
+    const row = issuesSheet.addRow({
+      srNo,
+      project: sanitizeExcelCell(issue.project?.name || "Unknown Project"),
+      subProject: sanitizeExcelCell(
+        issue.subProject ? `${issue.subProject.name} (${issue.subProject.type})` : "Project-wide"
+      ),
+      title: sanitizeExcelCell(issue.title),
+      description: sanitizeExcelCell(combinedDescription),
+      state: sanitizeExcelCell(issue.state),
+      severity: sanitizeExcelCell(issue.severity),
+      reporter: sanitizeExcelCell(issue.raiser?.name || "Unknown"),
+      assignee: sanitizeExcelCell(issue.assignee?.name || "Unassigned"),
+      raisedAt: formatExcelDate(issue.raisedAt),
+      closedAt: formatExcelDate(issue.closedAt),
+      attachmentLink: "None",
+      attachmentCount: issue.attachments.length
+    });
+    const approxDescLines = combinedDescription.split("\n").reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 44)), 0);
+    const approxTitleLines = Math.max(1, Math.ceil((issue.title || "").length / 30));
+    const computedHeight = Math.max(22, Math.max(approxDescLines, approxTitleLines) * 15);
+    row.height = computedHeight;
+    styleBaseBodyRow(row, 13, index % 2 === 1, 22);
+    const srCell = row.getCell("srNo");
+    srCell.alignment = { vertical: "middle", horizontal: "center" };
+    srCell.font = { size: 10, bold: true, color: { argb: "FF475569" }, name: "Calibri" };
+    row.getCell("title").alignment = { vertical: "middle", horizontal: "left", wrapText: true };
+    row.getCell("description").alignment = { vertical: "middle", horizontal: "left", wrapText: true };
+    row.getCell("raisedAt").alignment = { vertical: "middle", horizontal: "center" };
+    row.getCell("closedAt").alignment = { vertical: "middle", horizontal: "center" };
+    const statusCell = row.getCell("state");
+    statusCell.alignment = { vertical: "middle", horizontal: "center" };
+    const statusStyle = getStatusStyle(issue.state || "");
+    if (statusStyle) {
+      statusCell.fill = solidFill(statusStyle.fillArgb);
+      statusCell.font = { size: 10, bold: true, color: { argb: statusStyle.fontArgb }, name: "Calibri" };
+    }
+    const severityCell = row.getCell("severity");
+    severityCell.alignment = { vertical: "middle", horizontal: "center" };
+    const severityStyle = getSeverityStyle(issue.severity || "");
+    if (severityStyle) {
+      severityCell.fill = solidFill(severityStyle.fillArgb);
+      severityCell.font = { size: 10, bold: true, color: { argb: severityStyle.fontArgb }, name: "Calibri" };
+    }
+    const countCell = row.getCell("attachmentCount");
+    countCell.alignment = { vertical: "middle", horizontal: "center" };
+    countCell.font = {
+      size: 10,
+      bold: issue.attachments.length > 0,
+      color: { argb: issue.attachments.length > 0 ? "FF6A0D2A" : "FF94A3B8" },
+      name: "Calibri"
+    };
+    const linkCell = row.getCell("attachmentLink");
+    if (issue.attachments.length === 0) {
+      linkCell.value = "None";
+      linkCell.font = { color: { argb: "FF94A3B8" }, italic: true, size: 10, name: "Calibri" };
+    } else {
+      const primary = issue.attachments[0];
+      const primaryUrl = resolveAttachmentAbsoluteUrl(issue.id, primary.id, baseUrl);
+      const primaryKind = classifyFileType(primary);
+      const label = issue.attachments.length === 1 ? primaryKind === "Image" ? `Open Image (${sanitizeExcelCell(primary.fileName)})` : primaryKind === "PDF" ? `Open PDF (${sanitizeExcelCell(primary.fileName)})` : sanitizeExcelCell(primary.fileName) : `Open Primary (+${issue.attachments.length - 1} more \u2014 see Attachments tab)`;
+      linkCell.value = {
+        text: label,
+        hyperlink: primaryUrl,
+        tooltip: primaryUrl
+      };
+      linkCell.fill = solidFill("FFEFF6FF");
+      linkCell.font = {
+        color: { argb: "FF1D4ED8" },
+        underline: true,
+        size: 10,
+        name: "Calibri"
+      };
+      for (const att of issue.attachments) {
+        allAttachmentRows.push({
+          issueSrNo: srNo,
+          projectName: issue.project?.name || "Unknown Project",
+          issueTitle: issue.title,
+          fileType: classifyFileType(att),
+          fileName: att.fileName,
+          absoluteUrl: resolveAttachmentAbsoluteUrl(issue.id, att.id, baseUrl)
+        });
+      }
+    }
+  });
+  const attachSheet = workbook.addWorksheet("Attachments", {
+    views: [{ state: "frozen", ySplit: 1 }]
+  });
+  attachSheet.columns = [
+    { header: "Issue #", key: "issueSrNo", width: 10 },
+    { header: "Project", key: "project", width: 26 },
+    { header: "Issue Title", key: "issueTitle", width: 34 },
+    { header: "File Type", key: "fileType", width: 12 },
+    { header: "File Name", key: "fileName", width: 34 },
+    { header: "Direct Link", key: "directLink", width: 64 }
+  ];
+  styleHeaderRow(attachSheet.getRow(1), 6, /* @__PURE__ */ new Set([1, 4]));
+  attachSheet.autoFilter = {
+    from: { row: 1, column: 1 },
+    to: { row: 1, column: 6 }
+  };
+  if (allAttachmentRows.length === 0) {
+    const emptyRow = attachSheet.addRow({
+      issueSrNo: "\u2014",
+      project: "\u2014",
+      issueTitle: "No attachments found for the exported issues.",
+      fileType: "\u2014",
+      fileName: "\u2014",
+      directLink: "\u2014"
+    });
+    styleBaseBodyRow(emptyRow, 6, false, 22);
+    emptyRow.getCell("issueSrNo").alignment = { vertical: "middle", horizontal: "center" };
+    emptyRow.getCell("fileType").alignment = { vertical: "middle", horizontal: "center" };
+    emptyRow.getCell("issueTitle").font = { italic: true, color: { argb: "FF94A3B8" }, size: 10, name: "Calibri" };
+  } else {
+    allAttachmentRows.forEach((item, idx) => {
+      const row = attachSheet.addRow({
+        issueSrNo: item.issueSrNo,
+        project: sanitizeExcelCell(item.projectName),
+        issueTitle: sanitizeExcelCell(item.issueTitle),
+        fileType: item.fileType,
+        fileName: sanitizeExcelCell(item.fileName),
+        directLink: {
+          text: item.absoluteUrl,
+          hyperlink: item.absoluteUrl,
+          tooltip: item.absoluteUrl
+        }
+      });
+      const approxTitleLines = Math.max(1, Math.ceil((item.issueTitle || "").length / 30));
+      row.height = Math.max(22, approxTitleLines * 15);
+      styleBaseBodyRow(row, 6, idx % 2 === 1, 22);
+      const srCell = row.getCell("issueSrNo");
+      srCell.alignment = { vertical: "middle", horizontal: "center" };
+      srCell.font = { size: 10, bold: true, color: { argb: "FF475569" }, name: "Calibri" };
+      row.getCell("issueTitle").alignment = { vertical: "middle", horizontal: "left", wrapText: true };
+      const typeCell = row.getCell("fileType");
+      typeCell.alignment = { vertical: "middle", horizontal: "center" };
+      if (item.fileType === "Image") {
+        typeCell.fill = solidFill("FFE0E7FF");
+        typeCell.font = { size: 10, bold: true, color: { argb: "FF3730A3" }, name: "Calibri" };
+      } else if (item.fileType === "PDF") {
+        typeCell.fill = solidFill("FFFFE4E6");
+        typeCell.font = { size: 10, bold: true, color: { argb: "FF9F1239" }, name: "Calibri" };
+      }
+      const directLinkCell = row.getCell("directLink");
+      directLinkCell.fill = solidFill("FFEFF6FF");
+      directLinkCell.font = {
+        color: { argb: "FF1D4ED8" },
+        underline: true,
+        size: 10,
+        name: "Calibri"
+      };
+    });
+  }
+  return workbook;
 }
 
 // server/routes/issues.ts
@@ -8403,6 +10314,23 @@ async function validateIssueSubProjectAndAssignee(companyId, projectId, projectO
 var SERVERLESS_MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES) || Math.floor(4.5 * 1024 * 1024);
 function safeIssueErrorMessage(error, fallback) {
   return process.env.NODE_ENV === "production" ? fallback : error?.message || fallback;
+}
+async function logIssueActivity(params) {
+  try {
+    await prisma.issueActivityLog.create({
+      data: {
+        companyId: params.companyId,
+        issueId: params.issueId,
+        actorId: params.actorId,
+        action: params.action,
+        fromValue: params.fromValue ?? null,
+        toValue: params.toValue ?? null,
+        summary: params.summary
+      }
+    });
+  } catch (err) {
+    console.error("[Issues] Failed to write IssueActivityLog:", err);
+  }
 }
 var upload = multer2({
   storage: multer2.memoryStorage(),
@@ -8470,61 +10398,92 @@ router6.get("/summary", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve issues summary" });
   }
 });
+function buildIssueFilterWhere(companyId, ctx, query, userId) {
+  const { projectId, subProjectId, assigneeId, assignedToMe, reportedById, severity, state, search, fromDate, toDate } = query;
+  const where = { companyId };
+  if (projectId && projectId !== "ALL") {
+    const pId = String(projectId);
+    if (!canViewProject(ctx, pId)) {
+      return { error: "You do not have access to issues for this project.", status: 403 };
+    }
+    where.projectId = pId;
+  } else if (!ctx.isExecutive) {
+    where.projectId = { in: ctx.authorizedProjectIds };
+  }
+  if (severity && severity !== "ALL") {
+    where.severity = String(severity);
+  }
+  if (subProjectId && subProjectId !== "ALL") {
+    const sub = String(subProjectId);
+    if (sub === "main" || sub === "MAIN") {
+      where.subProjectId = null;
+    } else {
+      where.subProjectId = sub;
+    }
+  }
+  if (reportedById && reportedById !== "ALL") {
+    where.raisedBy = String(reportedById);
+  }
+  if (assignedToMe === "true") {
+    where.assigneeId = userId;
+  } else if (assigneeId && assigneeId !== "ALL") {
+    where.assigneeId = String(assigneeId);
+  }
+  if (state && state !== "ALL") {
+    const s = String(state);
+    if (s === "OPEN" || s === "Open") {
+      where.state = { not: "Closed" };
+    } else if (s === "OPEN_ONLY") {
+      where.state = "Open";
+    } else if (s === "PENDING_VERIFICATION" || s === "Pending Verification") {
+      where.state = "Pending Verification";
+    } else if (s === "CLOSED" || s === "Closed") {
+      where.state = "Closed";
+    } else {
+      where.state = s;
+    }
+  }
+  const createdAtFilter = {};
+  if (typeof fromDate === "string" && fromDate.trim()) {
+    const parsedFrom = new Date(fromDate.trim());
+    if (!Number.isNaN(parsedFrom.getTime())) {
+      createdAtFilter.gte = parsedFrom;
+    }
+  }
+  if (typeof toDate === "string" && toDate.trim()) {
+    const parsedTo = new Date(toDate.trim());
+    if (!Number.isNaN(parsedTo.getTime())) {
+      createdAtFilter.lte = parsedTo;
+    }
+  }
+  if (createdAtFilter.gte || createdAtFilter.lte) {
+    where.createdAt = createdAtFilter;
+  }
+  if (search && typeof search === "string" && search.trim()) {
+    const term = search.trim();
+    where.OR = [
+      { title: { contains: term, mode: "insensitive" } },
+      { detail: { contains: term, mode: "insensitive" } },
+      { project: { name: { contains: term, mode: "insensitive" } } }
+    ];
+  }
+  return { where };
+}
 router6.get("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
     const {
-      projectId,
-      subProjectId,
-      assigneeId,
-      severity,
-      state,
-      search,
       page,
       limit,
       sortBy = "raisedAt",
       sortOrder = "desc"
     } = req.query;
-    const where = { companyId: req.tenantId };
-    if (projectId && projectId !== "ALL") {
-      const pId = String(projectId);
-      if (!canViewProject(ctx, pId)) {
-        return res.status(403).json({ error: "You do not have access to issues for this project." });
-      }
-      where.projectId = pId;
-    } else {
-      if (!ctx.isExecutive) {
-        where.projectId = { in: ctx.authorizedProjectIds };
-      }
+    const filterResult = buildIssueFilterWhere(req.tenantId, ctx, req.query, user.id);
+    if (filterResult.error) {
+      return res.status(filterResult.status || 403).json({ error: filterResult.error });
     }
-    if (severity && severity !== "ALL") {
-      where.severity = String(severity);
-    }
-    if (subProjectId && subProjectId !== "ALL") {
-      where.subProjectId = String(subProjectId);
-    }
-    if (assigneeId && assigneeId !== "ALL") {
-      where.assigneeId = String(assigneeId);
-    }
-    if (state && state !== "ALL") {
-      const s = String(state);
-      if (s === "OPEN" || s === "Open") {
-        where.state = { not: "Closed" };
-      } else if (s === "CLOSED" || s === "Closed") {
-        where.state = "Closed";
-      } else {
-        where.state = s;
-      }
-    }
-    if (search && typeof search === "string" && search.trim()) {
-      const term = search.trim();
-      where.OR = [
-        { title: { contains: term, mode: "insensitive" } },
-        { detail: { contains: term, mode: "insensitive" } },
-        { project: { name: { contains: term, mode: "insensitive" } } }
-      ];
-    }
+    const where = filterResult.where;
     const selectProjection = {
       id: true,
       projectId: true,
@@ -8603,6 +10562,79 @@ router6.get("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to fetch issues" });
   }
 });
+router6.get("/export", requireAuth, async (req, res) => {
+  try {
+    const user = req.user;
+    const ctx = await getUserHierarchyContext(user.id);
+    const filterResult = buildIssueFilterWhere(req.tenantId, ctx, req.query, user.id);
+    if (filterResult.error) {
+      return res.status(filterResult.status || 403).json({ error: filterResult.error });
+    }
+    const exportWhere = { ...filterResult.where };
+    const rawIds = req.query.ids;
+    if (typeof rawIds === "string" && rawIds.trim()) {
+      const parsedIds = Array.from(
+        new Set(
+          rawIds.split(",").map((id) => id.trim()).filter(Boolean)
+        )
+      ).slice(0, 5e3);
+      if (parsedIds.length > 0) {
+        exportWhere.id = { in: parsedIds };
+      }
+    }
+    const { sortBy = "raisedAt", sortOrder = "desc" } = req.query;
+    const validSortFields = ["raisedAt", "severity", "state", "title"];
+    const field = validSortFields.includes(String(sortBy)) ? String(sortBy) : "raisedAt";
+    const order = String(sortOrder).toLowerCase() === "asc" ? "asc" : "desc";
+    const issues = await prisma.issue.findMany({
+      where: exportWhere,
+      select: {
+        id: true,
+        title: true,
+        detail: true,
+        stepsToReproduce: true,
+        state: true,
+        severity: true,
+        raisedAt: true,
+        closedAt: true,
+        reopenComment: true,
+        project: { select: { id: true, name: true } },
+        subProject: { select: { id: true, name: true, type: true } },
+        raiser: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true } },
+        attachments: {
+          select: {
+            id: true,
+            fileName: true,
+            mimeType: true,
+            fileType: true
+          },
+          orderBy: { createdAt: "asc" }
+        }
+      },
+      orderBy: [{ [field]: order }],
+      take: 5e3
+    });
+    const baseUrl = process.env.PUBLIC_API_URL || process.env.BACKEND_URL || `${req.protocol}://${req.get("host")}`;
+    const workbook = await buildIssuesWorkbook(issues, baseUrl);
+    const dateStamp = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="issues-export-${dateStamp}.xlsx"`
+    );
+    await workbook.xlsx.write(res);
+    res.end();
+  } catch (error) {
+    console.error("Failed to export issues to Excel:", error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Failed to export issues to Excel" });
+    }
+  }
+});
 router6.post("/", requireAuth, fileUploadLimiter, upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS), async (req, res) => {
   const uploadedS3Keys = [];
   try {
@@ -8642,7 +10674,7 @@ router6.post("/", requireAuth, fileUploadLimiter, upload.array("evidence", MAX_E
     }
     if (validation.data.taskId) {
       const targetTask = await prisma.task.findFirst({
-        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        where: { id: validation.data.taskId, ...buildTaskVisibilityWhere(companyId, user.id), phase: { projectId: project.id } },
         select: { id: true }
       });
       if (!targetTask) {
@@ -8650,11 +10682,19 @@ router6.post("/", requireAuth, fileUploadLimiter, upload.array("evidence", MAX_E
       }
     }
     const files = req.files || [];
+    if (files.length > MAX_EVIDENCE_ATTACHMENTS) {
+      return res.status(400).json({ error: "Maximum 5 proof images are allowed per issue." });
+    }
     const validatedFilesData = [];
     for (const file of files) {
+      if (!file.mimetype || !file.mimetype.startsWith("image/")) {
+        return res.status(400).json({ error: "Only image files are allowed for proof uploads." });
+      }
       const fileValidation = validateEvidenceFile(file);
-      if (!fileValidation.valid) {
-        return res.status(400).json({ error: fileValidation.error || "Invalid file attachment" });
+      if (!fileValidation.valid || fileValidation.fileType !== "IMAGE") {
+        return res.status(400).json({
+          error: fileValidation.error || "Only image files (PNG, JPG, JPEG, WEBP) are allowed for proof uploads."
+        });
       }
       validatedFilesData.push({ file, validation: fileValidation });
     }
@@ -8713,6 +10753,34 @@ router6.post("/", requireAuth, fileUploadLimiter, upload.array("evidence", MAX_E
         }
       }
     });
+    await logIssueActivity({
+      companyId,
+      issueId: issue.id,
+      actorId: user.id,
+      action: "CREATED",
+      summary: `Raised issue "${issue.title}"`
+    });
+    if (issue.assignee) {
+      await logIssueActivity({
+        companyId,
+        issueId: issue.id,
+        actorId: user.id,
+        action: "ASSIGNEE_CHANGED",
+        fromValue: "Unassigned",
+        toValue: issue.assignee.name,
+        summary: `Assigned to ${issue.assignee.name}`
+      });
+    }
+    if (attachmentsToCreate.length > 0) {
+      await logIssueActivity({
+        companyId,
+        issueId: issue.id,
+        actorId: user.id,
+        action: "ATTACHMENT_ADDED",
+        toValue: `${attachmentsToCreate.length} image${attachmentsToCreate.length === 1 ? "" : "s"}`,
+        summary: `Uploaded ${attachmentsToCreate.length} proof image${attachmentsToCreate.length === 1 ? "" : "s"}`
+      });
+    }
     if (issue.assigneeId && issue.assigneeId !== user.id) {
       const subLabel = issue.subProject?.name ? ` [${issue.subProject.name}]` : "";
       await createNotification({
@@ -8790,6 +10858,12 @@ router6.get("/:id", requireAuth, async (req, res) => {
             fileType: true,
             createdAt: true
           }
+        },
+        activityLogs: {
+          orderBy: { createdAt: "desc" },
+          include: {
+            actor: { select: { id: true, name: true, email: true, avatarUrl: true } }
+          }
         }
       }
     });
@@ -8804,7 +10878,8 @@ router6.get("/:id", requireAuth, async (req, res) => {
       });
       const isRaiser = issue.raisedBy === user.id;
       const isIssueOwner = issue.ownerId === user.id;
-      if (!isOwner && !isMember && !isRaiser && !isIssueOwner) {
+      const isAssignee = issue.assigneeId === user.id;
+      if (!isOwner && !isMember && !isRaiser && !isIssueOwner && !isAssignee) {
         return res.status(403).json({ error: "Forbidden: You do not have access to view this issue." });
       }
     }
@@ -8864,7 +10939,10 @@ router6.patch("/:id", requireAuth, async (req, res) => {
     const user = req.user;
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId },
-      include: { project: true }
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } }
+      }
     });
     if (!issue) {
       return res.status(404).json({ error: "Issue not found" });
@@ -8895,9 +10973,64 @@ router6.patch("/:id", requireAuth, async (req, res) => {
         subProject: { select: { id: true, name: true, type: true } },
         owner: { select: { id: true, name: true } },
         assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
-        raiser: { select: { id: true, name: true } }
+        raiser: { select: { id: true, name: true } },
+        attachments: {
+          select: {
+            id: true,
+            fileName: true,
+            fileSize: true,
+            mimeType: true,
+            fileType: true,
+            createdAt: true
+          }
+        }
       }
     });
+    if (validation.data.state && validation.data.state !== issue.state) {
+      await logIssueActivity({
+        companyId: req.tenantId,
+        issueId: updated.id,
+        actorId: user.id,
+        action: "STATUS_CHANGED",
+        fromValue: issue.state,
+        toValue: updated.state,
+        summary: `Changed status from ${issue.state} to ${updated.state}`
+      });
+    }
+    if (validation.data.assigneeId !== void 0 && validation.data.assigneeId !== issue.assigneeId) {
+      const fromName = issue.assignee?.name || "Unassigned";
+      const toName = updated.assignee?.name || "Unassigned";
+      await logIssueActivity({
+        companyId: req.tenantId,
+        issueId: updated.id,
+        actorId: user.id,
+        action: "ASSIGNEE_CHANGED",
+        fromValue: fromName,
+        toValue: toName,
+        summary: toName === "Unassigned" ? `Unassigned from ${fromName}` : `Reassigned from ${fromName} to ${toName}`
+      });
+    }
+    if (validation.data.severity && validation.data.severity !== issue.severity) {
+      await logIssueActivity({
+        companyId: req.tenantId,
+        issueId: updated.id,
+        actorId: user.id,
+        action: "SEVERITY_CHANGED",
+        fromValue: issue.severity,
+        toValue: updated.severity,
+        summary: `Changed severity from ${issue.severity} to ${updated.severity}`
+      });
+    }
+    const detailsChanged = validation.data.title !== void 0 && validation.data.title !== issue.title || validation.data.detail !== void 0 && validation.data.detail !== issue.detail || validation.data.stepsToReproduce !== void 0 && (validation.data.stepsToReproduce ?? null) !== (issue.stepsToReproduce ?? null);
+    if (detailsChanged) {
+      await logIssueActivity({
+        companyId: req.tenantId,
+        issueId: updated.id,
+        actorId: user.id,
+        action: "UPDATED",
+        summary: "Updated issue details"
+      });
+    }
     if (validation.data.assigneeId && validation.data.assigneeId !== issue.assigneeId && validation.data.assigneeId !== user.id) {
       const subLabel = updated.subProject?.name ? ` [${updated.subProject.name}]` : "";
       await createNotification({
@@ -8915,12 +11048,159 @@ router6.patch("/:id", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to update issue" });
   }
 });
+router6.post("/:id/mark-resolved", requireAuth, async (req, res) => {
+  try {
+    const user = req.user;
+    const { resolutionNote } = req.body || {};
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
+      include: {
+        project: true,
+        raiser: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } }
+      }
+    });
+    if (!issue) {
+      return res.status(404).json({ error: "Issue not found" });
+    }
+    const ctx = await getUserHierarchyContext(user.id);
+    const isAssignee = issue.assigneeId === user.id;
+    const isManagerOrAdmin = canManageIssue(ctx, issue);
+    if (!isAssignee && !isManagerOrAdmin) {
+      return res.status(403).json({
+        error: "Forbidden: Only the Assignee, Project Manager, or Admin can mark this issue resolved."
+      });
+    }
+    const trimmedNote = typeof resolutionNote === "string" && resolutionNote.trim() ? resolutionNote.trim() : null;
+    const updated = await prisma.issue.update({
+      where: { id: req.params.id },
+      data: {
+        state: "Pending Verification",
+        resolutionNote: trimmedNote
+      },
+      include: {
+        project: { select: { id: true, name: true } },
+        subProject: { select: { id: true, name: true, type: true } },
+        owner: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+        raiser: { select: { id: true, name: true } }
+      }
+    });
+    if (issue.raisedBy && issue.raisedBy !== user.id) {
+      void createNotification({
+        companyId: req.tenantId,
+        userId: issue.raisedBy,
+        projectId: issue.projectId,
+        title: "Issue Marked Resolved \u2014 Please Verify",
+        message: `${user.name} marked "${issue.title}" as resolved. Please verify and close the issue.`,
+        type: "issue_assignment",
+        linkUrl: `/projects/${issue.projectId}?tab=issues`,
+        isPush: true
+      }).catch((err) => {
+        console.error("[Issues] Mark-resolved notification failed:", err);
+      });
+      if (issue.raiser?.email) {
+        void sendIssueWorkflowEmail({
+          to: issue.raiser.email,
+          recipientName: issue.raiser.name,
+          actorName: user.name,
+          projectName: issue.project.name,
+          projectId: issue.projectId,
+          issueTitle: issue.title,
+          severity: issue.severity,
+          action: "MARK_RESOLVED",
+          note: trimmedNote
+        });
+      }
+    }
+    await logIssueActivity({
+      companyId: req.tenantId,
+      issueId: updated.id,
+      actorId: user.id,
+      action: "STATUS_CHANGED",
+      fromValue: issue.state,
+      toValue: "Pending Verification",
+      summary: "Marked issue as Pending Verification"
+    });
+    res.json({ message: "Issue marked resolved and awaiting verification", issue: updated });
+  } catch (error) {
+    console.error("Failed to mark issue resolved:", error);
+    res.status(500).json({ error: "Failed to mark issue resolved" });
+  }
+});
+router6.post("/:id/verify-close", requireAuth, async (req, res) => {
+  try {
+    const user = req.user;
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId: req.tenantId },
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } }
+      }
+    });
+    if (!issue) {
+      return res.status(404).json({ error: "Issue not found" });
+    }
+    const ctx = await getUserHierarchyContext(user.id);
+    const isReporter = issue.raisedBy === user.id;
+    const isManagerOrAdmin = canManageIssue(ctx, issue);
+    if (!isReporter && !isManagerOrAdmin) {
+      return res.status(403).json({
+        error: "Forbidden: Only the Reporter, Project Manager, or Admin can verify and close this issue."
+      });
+    }
+    const updated = await prisma.issue.update({
+      where: { id: req.params.id },
+      data: {
+        state: "Closed",
+        closedAt: /* @__PURE__ */ new Date()
+      },
+      include: {
+        project: { select: { id: true, name: true } },
+        subProject: { select: { id: true, name: true, type: true } },
+        owner: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+        raiser: { select: { id: true, name: true } }
+      }
+    });
+    if (issue.assigneeId && issue.assigneeId !== user.id) {
+      void createNotification({
+        companyId: req.tenantId,
+        userId: issue.assigneeId,
+        projectId: issue.projectId,
+        title: "Issue Verified & Closed",
+        message: `${user.name} verified and closed "${issue.title}".`,
+        type: "issue_assignment",
+        linkUrl: `/projects/${issue.projectId}?tab=issues`,
+        isPush: true
+      }).catch((err) => {
+        console.error("[Issues] Verify-close notification failed:", err);
+      });
+    }
+    await logIssueActivity({
+      companyId: req.tenantId,
+      issueId: updated.id,
+      actorId: user.id,
+      action: "STATUS_CHANGED",
+      fromValue: issue.state,
+      toValue: "Closed",
+      summary: "Verified and closed issue"
+    });
+    res.json({ message: "Issue verified and closed", issue: updated });
+  } catch (error) {
+    console.error("Failed to verify and close issue:", error);
+    res.status(500).json({ error: "Failed to verify and close issue" });
+  }
+});
 router6.post("/:id/close", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId },
-      include: { project: true }
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } }
+      }
     });
     if (!issue) {
       return res.status(404).json({ error: "Issue not found" });
@@ -8936,6 +11216,15 @@ router6.post("/:id/close", requireAuth, async (req, res) => {
         closedAt: /* @__PURE__ */ new Date()
       }
     });
+    await logIssueActivity({
+      companyId: req.tenantId,
+      issueId: updated.id,
+      actorId: user.id,
+      action: "STATUS_CHANGED",
+      fromValue: issue.state,
+      toValue: "Closed",
+      summary: "Marked issue as Closed"
+    });
     res.json({ message: "Issue closed", issue: updated });
   } catch (error) {
     res.status(500).json({ error: "Failed to close issue" });
@@ -8944,37 +11233,101 @@ router6.post("/:id/close", requireAuth, async (req, res) => {
 router6.post("/:id/reopen", requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    const { comment } = req.body;
-    if (!comment || !comment.trim()) {
-      return res.status(400).json({
-        error: "A non-empty comment explaining the reason is strictly required when reopening an issue."
-      });
-    }
+    const { comment, reason, assigneeId } = req.body || {};
+    const note = typeof reason === "string" && reason.trim() ? reason.trim() : typeof comment === "string" && comment.trim() ? comment.trim() : "";
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId },
-      include: { project: true }
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } }
+      }
     });
     if (!issue) {
       return res.status(404).json({ error: "Issue not found" });
     }
     const ctx = await getUserHierarchyContext(user.id);
-    if (!canManageIssue(ctx, issue)) {
+    const isReporter = issue.raisedBy === user.id;
+    if (!isReporter && !canManageIssue(ctx, issue)) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to reopen this issue." });
+    }
+    let targetAssigneeId = issue.assigneeId;
+    if (typeof assigneeId === "string" && assigneeId.trim()) {
+      const validUser = await prisma.user.findFirst({
+        where: { id: assigneeId.trim(), companyId: req.tenantId, deletedAt: null },
+        select: { id: true }
+      });
+      if (!validUser) {
+        return res.status(400).json({ error: "Selected assignee does not belong to this company." });
+      }
+      targetAssigneeId = validUser.id;
     }
     const updated = await prisma.issue.update({
       where: { id: req.params.id },
       data: {
         state: "Open",
         closedAt: null,
-        reopenComment: comment.trim()
+        assigneeId: targetAssigneeId,
+        reopenComment: note || issue.reopenComment
       },
       include: {
         project: { select: { id: true, name: true } },
-        owner: { select: { id: true, name: true } }
+        subProject: { select: { id: true, name: true, type: true } },
+        owner: { select: { id: true, name: true } },
+        assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
+        raiser: { select: { id: true, name: true } }
       }
     });
+    if (targetAssigneeId && targetAssigneeId !== user.id) {
+      void createNotification({
+        companyId: req.tenantId,
+        userId: targetAssigneeId,
+        projectId: issue.projectId,
+        title: "Issue Still Not Resolved \u2014 Reassigned",
+        message: `${user.name} reopened "${issue.title}"${note ? `: ${note}` : " \u2014 still not resolved."}`,
+        type: "issue_assignment",
+        linkUrl: `/projects/${issue.projectId}?tab=issues`,
+        isPush: true
+      }).catch((err) => {
+        console.error("[Issues] Reopen notification failed:", err);
+      });
+      if (updated.assignee?.email) {
+        void sendIssueWorkflowEmail({
+          to: updated.assignee.email,
+          recipientName: updated.assignee.name,
+          actorName: user.name,
+          projectName: issue.project.name,
+          projectId: issue.projectId,
+          issueTitle: issue.title,
+          severity: issue.severity,
+          action: "REOPENED",
+          note: note || null
+        });
+      }
+    }
+    await logIssueActivity({
+      companyId: req.tenantId,
+      issueId: updated.id,
+      actorId: user.id,
+      action: "STATUS_CHANGED",
+      fromValue: issue.state,
+      toValue: "Open",
+      summary: note ? `Reopened issue: ${note}` : "Reopened issue"
+    });
+    if (targetAssigneeId !== issue.assigneeId) {
+      const prevAssignee = issue.assigneeId ? await prisma.user.findUnique({ where: { id: issue.assigneeId }, select: { name: true } }) : null;
+      await logIssueActivity({
+        companyId: req.tenantId,
+        issueId: updated.id,
+        actorId: user.id,
+        action: "ASSIGNEE_CHANGED",
+        fromValue: prevAssignee?.name || "Unassigned",
+        toValue: updated.assignee?.name || "Unassigned",
+        summary: `Reassigned from ${prevAssignee?.name || "Unassigned"} to ${updated.assignee?.name || "Unassigned"}`
+      });
+    }
     res.json({ message: "Issue reopened", issue: updated });
   } catch (error) {
+    console.error("Failed to reopen issue:", error);
     res.status(500).json({ error: "Failed to reopen issue" });
   }
 });
@@ -9051,6 +11404,14 @@ router6.delete("/:id/attachments/:attachmentId", requireAuth, async (req, res) =
     await prisma.issueAttachment.delete({
       where: { id: attachmentId }
     });
+    await logIssueActivity({
+      companyId: req.tenantId,
+      issueId,
+      actorId: user.id,
+      action: "ATTACHMENT_REMOVED",
+      fromValue: attachment.fileName,
+      summary: `Removed proof image "${attachment.fileName}"`
+    });
     res.json({
       success: true,
       message: `Attachment "${attachment.fileName}" deleted permanently from cloud storage.`
@@ -9060,6 +11421,104 @@ router6.delete("/:id/attachments/:attachmentId", requireAuth, async (req, res) =
     res.status(500).json({ error: safeIssueErrorMessage(error, "Failed to delete attachment") });
   }
 });
+router6.post(
+  "/:id/attachments",
+  requireAuth,
+  fileUploadLimiter,
+  upload.array("evidence", MAX_EVIDENCE_ATTACHMENTS),
+  async (req, res) => {
+    const uploadedS3Keys = [];
+    try {
+      const user = req.user;
+      const companyId = req.tenantId;
+      const issue = await prisma.issue.findFirst({
+        where: { id: req.params.id, companyId },
+        include: {
+          project: { select: { id: true, ownerId: true } },
+          _count: { select: { attachments: true } }
+        }
+      });
+      if (!issue) {
+        return res.status(404).json({ error: "Issue not found" });
+      }
+      const ctx = await getUserHierarchyContext(user.id);
+      if (!canManageIssue(ctx, issue)) {
+        return res.status(403).json({
+          error: "Forbidden: You do not have permission to upload attachments to this issue."
+        });
+      }
+      const files = req.files || [];
+      if (files.length === 0) {
+        return res.status(400).json({ error: "No image files provided." });
+      }
+      if (issue._count.attachments + files.length > MAX_EVIDENCE_ATTACHMENTS) {
+        return res.status(400).json({
+          error: "Maximum 5 proof images are allowed per issue."
+        });
+      }
+      const validatedFilesData = [];
+      for (const file of files) {
+        if (!file.mimetype || !file.mimetype.startsWith("image/")) {
+          return res.status(400).json({ error: "Only image files are allowed for proof uploads." });
+        }
+        const fileValidation = validateEvidenceFile(file);
+        if (!fileValidation.valid || fileValidation.fileType !== "IMAGE") {
+          return res.status(400).json({
+            error: fileValidation.error || "Only image files (PNG, JPG, JPEG, WEBP) are allowed for proof uploads."
+          });
+        }
+        validatedFilesData.push({ file, validation: fileValidation });
+      }
+      const createdAttachments = [];
+      for (const item of validatedFilesData) {
+        const uploadResult = await storeEvidenceAttachment({
+          tenantId: companyId,
+          projectId: issue.projectId,
+          file: item.file,
+          validation: item.validation
+        });
+        uploadedS3Keys.push(uploadResult.s3Key);
+        const created = await prisma.issueAttachment.create({
+          data: {
+            issueId: issue.id,
+            fileName: item.file.originalname,
+            fileSize: item.file.size,
+            mimeType: item.validation.mimeType,
+            fileType: item.validation.fileType,
+            s3Key: uploadResult.s3Key,
+            s3Bucket: uploadResult.s3Bucket
+          },
+          select: {
+            id: true,
+            issueId: true,
+            fileName: true,
+            fileSize: true,
+            mimeType: true,
+            fileType: true,
+            createdAt: true
+          }
+        });
+        createdAttachments.push(created);
+      }
+      await logIssueActivity({
+        companyId,
+        issueId: issue.id,
+        actorId: user.id,
+        action: "ATTACHMENT_ADDED",
+        toValue: `${createdAttachments.length} image${createdAttachments.length === 1 ? "" : "s"}`,
+        summary: `Uploaded ${createdAttachments.length} proof image${createdAttachments.length === 1 ? "" : "s"}`
+      });
+      return res.status(201).json({ attachments: createdAttachments });
+    } catch (error) {
+      if (uploadedS3Keys.length > 0) {
+        await cleanupEvidenceFiles(uploadedS3Keys).catch(() => {
+        });
+      }
+      console.error("Failed to upload issue attachments:", error);
+      return res.status(500).json({ error: safeIssueErrorMessage(error, "Failed to upload proof images") });
+    }
+  }
+);
 var issues_default = router6;
 
 // server/routes/risks.ts
@@ -9261,7 +11720,7 @@ router7.post("/", async (req, res) => {
     }
     if (validation.data.taskId) {
       const targetTask = await prisma.task.findFirst({
-        where: { id: validation.data.taskId, companyId, phase: { projectId: project.id } },
+        where: { id: validation.data.taskId, ...buildTaskVisibilityWhere(companyId, user.id), phase: { projectId: project.id } },
         select: { id: true }
       });
       if (!targetTask) {
@@ -9627,11 +12086,14 @@ router9.get("/", async (req, res) => {
       const companyId = req.tenantId;
       const ctx = await getUserHierarchyContext(user.id);
       const visibleProjectIds = ctx.authorizedProjectIds;
+      const isCeoOrExec = ctx.isExecutive || String(user.role || "").trim().toUpperCase() === "CEO";
       const [
         notifications,
         pendingQualityChecks,
         projects,
-        visibleWorkloadUserIds
+        visibleWorkloadUserIds,
+        projectActiveTasksCount,
+        generalActiveTasksCount
       ] = await Promise.all([
         // 1. Direct Notifications for user
         prisma.notification.findMany({
@@ -9645,7 +12107,7 @@ router9.get("/", async (req, res) => {
             mandatory: true,
             checkedAt: null,
             task: {
-              companyId,
+              ...buildTaskVisibilityWhere(companyId, user.id),
               assigneeId: user.id,
               state: { not: "Completed" }
             }
@@ -9676,6 +12138,7 @@ router9.get("/", async (req, res) => {
               orderBy: { order: "asc" },
               include: {
                 tasks: {
+                  where: buildTaskVisibilityWhere(companyId, user.id),
                   select: {
                     id: true,
                     title: true,
@@ -9740,7 +12203,22 @@ router9.get("/", async (req, res) => {
           orderBy: { name: "asc" }
         }),
         // 4. Determine visible workload user IDs
-        getVisibleWorkloadUserIds(ctx)
+        getVisibleWorkloadUserIds(ctx),
+        // 5. Company-wide active project tasks & general tasks (for CEO dashboard KPI)
+        isCeoOrExec ? prisma.task.count({
+          where: {
+            companyId,
+            phaseId: { not: null },
+            state: { not: "Completed" }
+          }
+        }) : Promise.resolve(0),
+        isCeoOrExec ? prisma.task.count({
+          where: {
+            companyId,
+            phaseId: null,
+            state: { not: "Completed" }
+          }
+        }) : Promise.resolve(0)
       ]);
       const criticalIssues = projects.flatMap(
         (p) => p.issues.filter((i) => i.severity === "Critical").map((i) => ({ ...i, project: { id: p.id, name: p.name } }))
@@ -9794,11 +12272,11 @@ router9.get("/", async (req, res) => {
           category: "RISK_FLAG",
           title: `Task Risk Flagged: ${task.title}`,
           subtitle: task.riskFlagReason || "Execution risk noted by team",
-          projectId: task.phase.project.id,
-          projectName: task.phase.project.name,
+          projectId: task.phase?.project?.id ?? null,
+          projectName: task.phase?.project?.name ?? "General Tasks",
           severity: "High",
           timestamp: task.updatedAt,
-          linkUrl: `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}`
+          linkUrl: task.phase?.project ? `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}` : "/general-tasks"
         });
       }
       for (const task of blockedTasks) {
@@ -9807,11 +12285,11 @@ router9.get("/", async (req, res) => {
           category: "BLOCKED",
           title: `Task Blocked: ${task.title}`,
           subtitle: `Assigned to ${task.assignee?.name || "Unassigned"}`,
-          projectId: task.phase.project.id,
-          projectName: task.phase.project.name,
+          projectId: task.phase?.project?.id ?? null,
+          projectName: task.phase?.project?.name ?? "General Tasks",
           severity: "Critical",
           timestamp: task.updatedAt,
-          linkUrl: `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}`
+          linkUrl: task.phase?.project ? `/projects/${task.phase.project.id}?tab=tasks&task=${task.id}` : "/general-tasks"
         });
       }
       for (const check of pendingQualityChecks) {
@@ -9820,11 +12298,11 @@ router9.get("/", async (req, res) => {
           category: "QUALITY_CHECK",
           title: `Mandatory Quality Check: ${check.label}`,
           subtitle: `Required for completion of "${check.task.title}"`,
-          projectId: check.task.phase.project.id,
-          projectName: check.task.phase.project.name,
+          projectId: check.task.phase?.project?.id ?? null,
+          projectName: check.task.phase?.project?.name ?? "General Tasks",
           severity: "Normal",
           timestamp: check.createdAt,
-          linkUrl: `/projects/${check.task.phase.project.id}?tab=tasks&task=${check.task.id}`
+          linkUrl: check.task.phase?.project ? `/projects/${check.task.phase.project.id}?tab=tasks&task=${check.task.id}` : "/general-tasks"
         });
       }
       alertItems.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -10004,7 +12482,12 @@ router9.get("/", async (req, res) => {
           totalProjectsCount: projects.length,
           onTrackCount,
           atRiskCount,
-          offTrackCount
+          offTrackCount,
+          activeTasks: {
+            total: projectActiveTasksCount + generalActiveTasksCount,
+            projectTasks: projectActiveTasksCount,
+            generalTasks: generalActiveTasksCount
+          }
         },
         dashboardScope: {
           roleRank: ctx.roleRank,
@@ -10089,7 +12572,7 @@ router9.get("/badges", async (req, res) => {
       }),
       prisma.task.count({
         where: {
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           hasRiskFlag: true,
           phase: { projectId: { in: visibleProjectIds } },
           state: { not: "Completed" }
@@ -10097,7 +12580,7 @@ router9.get("/badges", async (req, res) => {
       }),
       prisma.task.count({
         where: {
-          companyId,
+          ...buildTaskVisibilityWhere(companyId, user.id),
           state: "Blocked",
           phase: { projectId: { in: visibleProjectIds } }
         }
@@ -10107,7 +12590,7 @@ router9.get("/badges", async (req, res) => {
           mandatory: true,
           checkedAt: null,
           task: {
-            companyId,
+            ...buildTaskVisibilityWhere(companyId, user.id),
             assigneeId: user.id,
             state: { not: "Completed" }
           }
@@ -10190,9 +12673,9 @@ router10.get("/summary", requireAuth, async (req, res) => {
           },
           tasks: {
             where: {
-              companyId,
+              ...buildTaskVisibilityWhere(companyId, user.id),
               state: { not: "Completed" },
-              ...ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }
+              ...ctx.bypassPermissions || ctx.isExecutive ? {} : { OR: [{ phaseId: null }, { phase: { projectId: { in: ctx.authorizedProjectIds } } }] }
             },
             select: {
               id: true,
@@ -10329,9 +12812,9 @@ router10.get("/", requireAuth, async (req, res) => {
           },
           tasks: {
             where: {
-              companyId,
+              ...buildTaskVisibilityWhere(companyId, user.id),
               state: { not: "Completed" },
-              ...ctx.bypassPermissions || ctx.isExecutive ? {} : { phase: { projectId: { in: ctx.authorizedProjectIds } } }
+              ...ctx.bypassPermissions || ctx.isExecutive ? {} : { OR: [{ phaseId: null }, { phase: { projectId: { in: ctx.authorizedProjectIds } } }] }
             },
             select: {
               id: true,
@@ -10719,13 +13202,202 @@ router11.delete("/:id", requireAuth, async (req, res) => {
 });
 var notifications_default = router11;
 
-// server/routes/approvals.ts
+// server/routes/push.ts
 init_prisma();
 import { Router as Router12 } from "express";
-init_authorizationService();
+import { z as z2 } from "zod";
 var router12 = Router12();
 router12.use(requireTenantContext);
-router12.get("/summary", requireAuth, async (req, res) => {
+var PushSubscribeSchema = z2.object({
+  endpoint: z2.string().url("Invalid push endpoint URL").max(2e3),
+  keys: z2.object({
+    p256dh: z2.string().min(1, "Missing p256dh key").max(512),
+    auth: z2.string().min(1, "Missing auth key").max(256)
+  }),
+  userAgent: z2.string().max(500).optional()
+});
+var PushUnsubscribeSchema = z2.object({
+  endpoint: z2.string().url().max(2e3).optional()
+});
+router12.get("/vapid-public-key", (_req, res) => {
+  return res.json({
+    enabled: isPushEnabled(),
+    publicKey: getVapidPublicKey()
+  });
+});
+router12.get("/status", async (req, res) => {
+  try {
+    const companyId = req.tenantId;
+    const userId = req.user.id;
+    const endpoint = typeof req.query.endpoint === "string" ? req.query.endpoint.trim() : "";
+    const [subscriptionCount, matching] = await Promise.all([
+      prisma.pushSubscription.count({
+        where: { companyId, userId }
+      }),
+      endpoint ? prisma.pushSubscription.findFirst({
+        where: { companyId, userId, endpoint },
+        select: { id: true }
+      }) : Promise.resolve(null)
+    ]);
+    return res.json({
+      enabled: isPushEnabled(),
+      subscriptionCount,
+      subscribed: endpoint ? Boolean(matching) : subscriptionCount > 0
+    });
+  } catch (error) {
+    console.error("[Push] Failed to check status:", error);
+    return res.status(500).json({ error: "Failed to check desktop push status" });
+  }
+});
+router12.post("/subscribe", async (req, res) => {
+  try {
+    if (!isPushEnabled()) {
+      return res.status(503).json({ error: "Desktop push notifications are not configured on the server." });
+    }
+    const parsed = PushSubscribeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid push subscription" });
+    }
+    const companyId = req.tenantId;
+    const userId = req.user.id;
+    const { endpoint, keys, userAgent } = parsed.data;
+    const subscription = await prisma.pushSubscription.upsert({
+      where: { endpoint },
+      update: {
+        companyId,
+        userId,
+        p256dh: keys.p256dh,
+        auth: keys.auth,
+        userAgent: userAgent || req.get("user-agent") || null
+      },
+      create: {
+        companyId,
+        userId,
+        endpoint,
+        p256dh: keys.p256dh,
+        auth: keys.auth,
+        userAgent: userAgent || req.get("user-agent") || null
+      },
+      select: {
+        id: true,
+        endpoint: true,
+        createdAt: true
+      }
+    });
+    return res.status(201).json({ ok: true, subscription });
+  } catch (error) {
+    console.error("[Push] Failed to save subscription:", error);
+    return res.status(500).json({ error: "Failed to save push subscription" });
+  }
+});
+router12.post("/unsubscribe", async (req, res) => {
+  try {
+    const parsed = PushUnsubscribeSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid unsubscribe payload" });
+    }
+    const removed = await removeUserPushSubscriptions({
+      companyId: req.tenantId,
+      userId: req.user.id,
+      endpoint: parsed.data.endpoint
+    });
+    return res.json({ ok: true, removed });
+  } catch (error) {
+    console.error("[Push] Failed to unsubscribe:", error);
+    return res.status(500).json({ error: "Failed to remove push subscription" });
+  }
+});
+router12.post("/test", async (req, res) => {
+  try {
+    if (!isPushEnabled()) {
+      return res.status(503).json({ error: "Desktop push notifications are not configured on the server." });
+    }
+    const result = await sendPushToUser({
+      companyId: req.tenantId,
+      userId: req.user.id,
+      title: "Desktop Push Active",
+      body: "You will now receive workspace alerts even when this tab is in the background or closed.",
+      url: "/settings",
+      tag: "push-test"
+    });
+    if (result.sent === 0) {
+      return res.status(400).json({
+        error: "No active push subscription found for this browser. Enable Desktop Push first."
+      });
+    }
+    return res.json({ ok: true, ...result });
+  } catch (error) {
+    console.error("[Push] Failed to send test notification:", error);
+    return res.status(500).json({ error: "Failed to send test push notification" });
+  }
+});
+var push_default = router12;
+
+// server/routes/calls.ts
+init_prisma();
+import { Router as Router13 } from "express";
+import { z as z3 } from "zod";
+var router13 = Router13();
+var CallTokenSchema = z3.object({
+  conversationId: z3.string().trim().min(1, "conversationId is required"),
+  type: z3.enum(["direct", "group"]).optional()
+});
+router13.post("/token", requireAuth, async (req, res) => {
+  try {
+    const user = req.user;
+    const companyId = req.tenantId;
+    const parsed = CallTokenSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid request" });
+    }
+    const { conversationId } = parsed.data;
+    const conversation = await prisma.chatConversation.findFirst({
+      where: {
+        id: conversationId,
+        project: { companyId }
+      },
+      select: {
+        id: true,
+        projectId: true,
+        type: true,
+        user1Id: true,
+        user2Id: true
+      }
+    });
+    if (!conversation) {
+      return res.status(404).json({ error: "Conversation not found" });
+    }
+    if (conversation.type === "DIRECT") {
+      if (conversation.user1Id !== user.id && conversation.user2Id !== user.id) {
+        return res.status(403).json({ error: "Forbidden: You are not a participant of this conversation." });
+      }
+    } else {
+      const hasAccess = await canAccessProjectChat(user.id, user.role, conversation.projectId, companyId);
+      if (!hasAccess) {
+        return res.status(403).json({ error: "Forbidden: You do not have access to this group chat." });
+      }
+    }
+    const minted = mintAgoraVoiceToken(companyId, conversation.id, user.id);
+    if (!minted) {
+      return res.status(503).json({
+        error: "Voice calling is not configured on the server (missing AGORA_APP_ID or AGORA_APP_CERTIFICATE)."
+      });
+    }
+    return res.json(minted);
+  } catch (error) {
+    console.error("[Calls] Failed to mint Agora token:", error);
+    return res.status(500).json({ error: "Failed to generate voice call token" });
+  }
+});
+var calls_default = router13;
+
+// server/routes/approvals.ts
+init_prisma();
+import { Router as Router14 } from "express";
+init_authorizationService();
+var router14 = Router14();
+router14.use(requireTenantContext);
+router14.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -10783,7 +13455,7 @@ router12.get("/summary", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve approvals summary" });
   }
 });
-router12.get("/", requireAuth, async (req, res) => {
+router14.get("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const {
@@ -10894,7 +13566,7 @@ router12.get("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve approval requests" });
   }
 });
-router12.get("/project/:projectId", requireAuth, async (req, res) => {
+router14.get("/project/:projectId", requireAuth, async (req, res) => {
   try {
     const { projectId } = req.params;
     const user = req.user;
@@ -10930,7 +13602,7 @@ router12.get("/project/:projectId", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve approvals" });
   }
 });
-router12.post("/", requireAuth, async (req, res) => {
+router14.post("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const {
@@ -11024,7 +13696,7 @@ router12.post("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to create approval request" });
   }
 });
-router12.post("/:id/decide", requireAuth, async (req, res) => {
+router14.post("/:id/decide", requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const { action, decisionNote } = req.body;
@@ -11161,7 +13833,7 @@ router12.post("/:id/decide", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to process approval decision" });
   }
 });
-router12.post("/:id/resubmit", requireAuth, async (req, res) => {
+router14.post("/:id/resubmit", requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const user = req.user;
@@ -11216,14 +13888,14 @@ router12.post("/:id/resubmit", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to resubmit request" });
   }
 });
-var approvals_default = router12;
+var approvals_default = router14;
 
 // server/routes/baselines.ts
 init_prisma();
-import { Router as Router13 } from "express";
+import { Router as Router15 } from "express";
 init_authorizationService();
-var router13 = Router13();
-router13.use(requireTenantContext);
+var router15 = Router15();
+router15.use(requireTenantContext);
 function sanitizeBaselineForViewer(baseline, hideFinancials) {
   if (!hideFinancials) return baseline;
   try {
@@ -11243,7 +13915,7 @@ function sanitizeBaselineForViewer(baseline, hideFinancials) {
     return baseline;
   }
 }
-router13.get("/:id/baselines", requireAuth, async (req, res) => {
+router15.get("/:id/baselines", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
@@ -11270,7 +13942,7 @@ router13.get("/:id/baselines", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve baselines" });
   }
 });
-router13.post("/:id/baselines", requireAuth, async (req, res) => {
+router15.post("/:id/baselines", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
@@ -11378,7 +14050,7 @@ router13.post("/:id/baselines", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to create baseline" });
   }
 });
-router13.get("/:id/baselines/compare", requireAuth, async (req, res) => {
+router15.get("/:id/baselines/compare", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const versionParam = req.query.version;
@@ -11486,15 +14158,15 @@ router13.get("/:id/baselines/compare", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to generate baseline comparison" });
   }
 });
-var baselines_default = router13;
+var baselines_default = router15;
 
 // server/routes/changelog.ts
 init_prisma();
-import { Router as Router14 } from "express";
+import { Router as Router16 } from "express";
 init_authorizationService();
-var router14 = Router14();
-router14.use(requireTenantContext);
-router14.get("/:id/changelog", requireAuth, async (req, res) => {
+var router16 = Router16();
+router16.use(requireTenantContext);
+router16.get("/:id/changelog", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
@@ -11541,15 +14213,15 @@ router14.get("/:id/changelog", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve change logs" });
   }
 });
-var changelog_default = router14;
+var changelog_default = router16;
 
 // server/routes/budget.ts
 init_prisma();
-import { Router as Router15 } from "express";
+import { Router as Router17 } from "express";
 init_authorizationService();
-var router15 = Router15();
-router15.use(requireTenantContext);
-router15.get("/:id/budget", requireAuth, async (req, res) => {
+var router17 = Router17();
+router17.use(requireTenantContext);
+router17.get("/:id/budget", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
@@ -11622,7 +14294,7 @@ router15.get("/:id/budget", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve project budget" });
   }
 });
-router15.post("/:id/budget/spend", requireAuth, async (req, res) => {
+router17.post("/:id/budget/spend", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
@@ -11712,15 +14384,15 @@ router15.post("/:id/budget/spend", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to record spend" });
   }
 });
-var budget_default = router15;
+var budget_default = router17;
 
 // server/routes/portfolio.ts
 init_prisma();
-import { Router as Router16 } from "express";
+import { Router as Router18 } from "express";
 init_authorizationService();
-var router16 = Router16();
-router16.use(requireTenantContext);
-router16.get("/summary", requireAuth, async (req, res) => {
+var router18 = Router18();
+router18.use(requireTenantContext);
+router18.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -11749,6 +14421,7 @@ router16.get("/summary", requireAuth, async (req, res) => {
             plannedEnd: true,
             order: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId, user.id),
               select: {
                 state: true,
                 plannedHours: true
@@ -11830,7 +14503,7 @@ router16.get("/summary", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve portfolio summary" });
   }
 });
-router16.get(["/", "/ceo"], requireAuth, async (req, res) => {
+router18.get(["/", "/ceo"], requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -11854,6 +14527,7 @@ router16.get(["/", "/ceo"], requireAuth, async (req, res) => {
             plannedEnd: true,
             order: true,
             tasks: {
+              where: buildTaskVisibilityWhere(req.tenantId, user.id),
               select: {
                 state: true,
                 plannedHours: true
@@ -12012,15 +14686,15 @@ router16.get(["/", "/ceo"], requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve CEO portfolio" });
   }
 });
-var portfolio_default = router16;
+var portfolio_default = router18;
 
 // server/routes/documents.ts
 init_prisma();
-import { Router as Router17 } from "express";
+import { Router as Router19 } from "express";
 import multer3 from "multer";
 init_authorizationService();
-var router17 = Router17();
-router17.use(requireTenantContext);
+var router19 = Router19();
+router19.use(requireTenantContext);
 var SERVERLESS_MAX_UPLOAD_BYTES2 = Number(process.env.MAX_UPLOAD_BYTES) || Math.floor(4.5 * 1024 * 1024);
 function safeErrorMessage(error, fallback) {
   return process.env.NODE_ENV === "production" ? fallback : error?.message || fallback;
@@ -12050,7 +14724,7 @@ async function canAccessDocuments(userId, companyId, projectId) {
   });
   return { exists: true, allowed: !!hasTask };
 }
-router17.get("/projects/:id/documents", requireAuth, async (req, res) => {
+router19.get("/projects/:id/documents", requireAuth, async (req, res) => {
   try {
     const { id: projectId } = req.params;
     const user = req.user;
@@ -12096,7 +14770,7 @@ router17.get("/projects/:id/documents", requireAuth, async (req, res) => {
           mimeType: true,
           uploadedBy: true,
           comment: true,
-          createdAt: true,
+          uploadedAt: true,
           uploader: { select: { id: true, name: true } }
         }
       }
@@ -12137,7 +14811,7 @@ router17.get("/projects/:id/documents", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve documents" });
   }
 });
-router17.post(
+router19.post(
   "/projects/:id/documents",
   requireAuth,
   fileUploadLimiter,
@@ -12160,7 +14834,7 @@ router17.post(
         return res.status(400).json({ error: "A file must be provided for upload." });
       }
       if (file.size > MAX_FILE_SIZE_BYTES) {
-        return res.status(400).json({ error: "File exceeds the maximum allowed size of 25 MB." });
+        return res.status(400).json({ error: "File exceeds the maximum allowed size of 10 MB." });
       }
       const validation = validateFileType(file.originalname, file.buffer);
       if (!validation.valid) {
@@ -12211,7 +14885,7 @@ router17.post(
     }
   }
 );
-router17.post(
+router19.post(
   "/documents/:id/versions",
   requireAuth,
   fileUploadLimiter,
@@ -12238,7 +14912,7 @@ router17.post(
         return res.status(400).json({ error: "A file must be provided for the new version." });
       }
       if (file.size > MAX_FILE_SIZE_BYTES) {
-        return res.status(400).json({ error: "File exceeds the maximum allowed size of 25 MB." });
+        return res.status(400).json({ error: "File exceeds the maximum allowed size of 10 MB." });
       }
       const validation = validateFileType(file.originalname, file.buffer);
       if (!validation.valid) {
@@ -12278,7 +14952,7 @@ router17.post(
     }
   }
 );
-router17.get("/documents/:id/download", requireAuth, async (req, res) => {
+router19.get("/documents/:id/download", requireAuth, async (req, res) => {
   try {
     const { id: documentId } = req.params;
     const versionParam = req.query.version;
@@ -12329,7 +15003,7 @@ router17.get("/documents/:id/download", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve document binary from storage" });
   }
 });
-router17.delete("/documents/:id", requireAuth, async (req, res) => {
+router19.delete("/documents/:id", requireAuth, async (req, res) => {
   try {
     const { id: documentId } = req.params;
     const user = req.user;
@@ -12371,7 +15045,7 @@ router17.delete("/documents/:id", requireAuth, async (req, res) => {
     res.status(500).json({ error: safeErrorMessage(error, "Failed to delete document") });
   }
 });
-router17.delete("/documents/:id/versions/:version", requireAuth, async (req, res) => {
+router19.delete("/documents/:id/versions/:version", requireAuth, async (req, res) => {
   try {
     const { id: documentId, version: versionStr } = req.params;
     const versionNum = parseInt(versionStr, 10);
@@ -12438,21 +15112,21 @@ router17.delete("/documents/:id/versions/:version", requireAuth, async (req, res
     res.status(500).json({ error: safeErrorMessage(error, "Failed to delete document version") });
   }
 });
-var documents_default = router17;
+var documents_default = router19;
 
 // server/routes/calendar.ts
 init_prisma();
-import { Router as Router18 } from "express";
-import { z as z2 } from "zod";
+import { Router as Router20 } from "express";
+import { z as z4 } from "zod";
 init_authorizationService();
-var router18 = Router18();
-router18.use(requireTenantContext);
-var CompanyCalendarEventCreateSchema = z2.object({
-  title: z2.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters"),
-  description: z2.string().trim().nullable().optional(),
-  startDate: z2.string().min(1, "Start date is required"),
-  endDate: z2.string().nullable().optional(),
-  eventType: z2.enum(["HOLIDAY", "COMPANY_EVENT", "NON_WORKING"]).optional().default("HOLIDAY")
+var router20 = Router20();
+router20.use(requireTenantContext);
+var CompanyCalendarEventCreateSchema = z4.object({
+  title: z4.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters"),
+  description: z4.string().trim().nullable().optional(),
+  startDate: z4.string().min(1, "Start date is required"),
+  endDate: z4.string().nullable().optional(),
+  eventType: z4.enum(["HOLIDAY", "COMPANY_EVENT", "NON_WORKING"]).optional().default("HOLIDAY")
 }).refine(
   (data) => {
     if (data.endDate) {
@@ -12464,12 +15138,12 @@ var CompanyCalendarEventCreateSchema = z2.object({
   },
   { message: "End date cannot precede start date", path: ["endDate"] }
 );
-var CompanyCalendarEventUpdateSchema = z2.object({
-  title: z2.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters").optional(),
-  description: z2.string().trim().nullable().optional(),
-  startDate: z2.string().min(1).optional(),
-  endDate: z2.string().nullable().optional(),
-  eventType: z2.enum(["HOLIDAY", "COMPANY_EVENT", "NON_WORKING"]).optional()
+var CompanyCalendarEventUpdateSchema = z4.object({
+  title: z4.string().trim().min(1, "Title is required").max(120, "Title cannot exceed 120 characters").optional(),
+  description: z4.string().trim().nullable().optional(),
+  startDate: z4.string().min(1).optional(),
+  endDate: z4.string().nullable().optional(),
+  eventType: z4.enum(["HOLIDAY", "COMPANY_EVENT", "NON_WORKING"]).optional()
 });
 var COMPANY_EVENT_COLORS = {
   HOLIDAY: "#DC2626",
@@ -12483,7 +15157,7 @@ async function getCalendarEvents(user, companyId, startDate, endDate) {
     // 1. Personal Tasks (strictly assigned to authenticated user)
     prisma.task.findMany({
       where: {
-        ...companyFilter,
+        AND: [buildTaskVisibilityWhere(companyId, user.id)],
         assigneeId: user.id,
         OR: [
           { plannedStart: { lte: endDate }, plannedEnd: { gte: startDate } }
@@ -12538,8 +15212,9 @@ async function getCalendarEvents(user, companyId, startDate, endDate) {
       // Blue for tasks
       extendedProps: {
         type: "task",
-        projectId: task.phase.project.id,
-        projectName: task.phase.project.name,
+        projectId: task.phase?.project?.id ?? null,
+        projectName: task.phase?.project?.name ?? (task.category ? `General (${task.category})` : "General Tasks"),
+        category: task.category ?? null,
         taskId: task.id,
         assigneeId: task.assigneeId,
         assigneeName: task.assignee?.name,
@@ -12589,7 +15264,7 @@ async function getCalendarEvents(user, companyId, startDate, endDate) {
   }
   return events;
 }
-router18.get("/", async (req, res) => {
+router20.get("/", async (req, res) => {
   try {
     const user = req.user;
     if (!user) {
@@ -12612,7 +15287,7 @@ router18.get("/", async (req, res) => {
     res.status(500).json({ error: "Failed to fetch calendar events" });
   }
 });
-router18.get("/today", async (req, res) => {
+router20.get("/today", async (req, res) => {
   try {
     const user = req.user;
     if (!user) {
@@ -12642,7 +15317,7 @@ router18.get("/today", async (req, res) => {
     const latestEnd = new Date(Math.max(dayEndUtc.getTime(), dayEndLocal.getTime()));
     const tasks = await prisma.task.findMany({
       where: {
-        companyId: req.tenantId,
+        AND: [buildTaskVisibilityWhere(req.tenantId, user.id)],
         assigneeId: user.id,
         phase: {
           projectId: { in: visibleProjectIds }
@@ -12682,13 +15357,15 @@ router18.get("/today", async (req, res) => {
       color: "#3B82F6",
       extendedProps: {
         type: "task",
-        projectId: task.phase.project.id,
-        projectName: task.phase.project.name,
+        projectId: task.phase?.project?.id ?? null,
+        projectName: task.phase?.project?.name ?? (task.category ? `General (${task.category})` : "General Tasks"),
+        category: task.category ?? null,
         taskId: task.id,
         assigneeId: task.assigneeId,
         assigneeName: task.assignee?.name,
         state: task.state,
-        priority: task.priority
+        priority: task.priority,
+        createdAt: task.createdAt.toISOString()
       }
     }));
     res.json(todayTasks);
@@ -12697,7 +15374,7 @@ router18.get("/today", async (req, res) => {
     res.status(500).json({ error: "Failed to fetch today's tasks" });
   }
 });
-router18.get("/reminders/due", requireAuth, async (req, res) => {
+router20.get("/reminders/due", requireAuth, async (req, res) => {
   try {
     const now = /* @__PURE__ */ new Date();
     const thirtyMinsAgo = new Date(now.getTime() - 30 * 60 * 1e3);
@@ -12719,7 +15396,7 @@ router18.get("/reminders/due", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to fetch due reminders" });
   }
 });
-router18.post("/reminders", async (req, res) => {
+router20.post("/reminders", async (req, res) => {
   try {
     const user = req.user;
     if (!user) {
@@ -12753,7 +15430,7 @@ router18.post("/reminders", async (req, res) => {
     res.status(500).json({ error: "Failed to create reminder" });
   }
 });
-router18.put("/reminders/:id", async (req, res) => {
+router20.put("/reminders/:id", async (req, res) => {
   try {
     const user = req.user;
     if (!user) {
@@ -12797,7 +15474,7 @@ router18.put("/reminders/:id", async (req, res) => {
     res.status(500).json({ error: "Failed to update reminder" });
   }
 });
-router18.patch("/reminders/:id/dismiss", requireAuth, async (req, res) => {
+router20.patch("/reminders/:id/dismiss", requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const existing = await prisma.reminder.findFirst({
@@ -12824,7 +15501,7 @@ router18.patch("/reminders/:id/dismiss", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to dismiss reminder" });
   }
 });
-router18.delete("/reminders/:id", async (req, res) => {
+router20.delete("/reminders/:id", async (req, res) => {
   try {
     const user = req.user;
     if (!user) {
@@ -12846,7 +15523,7 @@ router18.delete("/reminders/:id", async (req, res) => {
     res.status(500).json({ error: "Failed to delete reminder" });
   }
 });
-router18.post("/company-events", requireAuth, async (req, res) => {
+router20.post("/company-events", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -12885,7 +15562,7 @@ router18.post("/company-events", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to create company calendar event" });
   }
 });
-router18.put("/company-events/:id", requireAuth, async (req, res) => {
+router20.put("/company-events/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -12929,7 +15606,7 @@ router18.put("/company-events/:id", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to update company calendar event" });
   }
 });
-router18.delete("/company-events/:id", requireAuth, async (req, res) => {
+router20.delete("/company-events/:id", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -12951,19 +15628,19 @@ router18.delete("/company-events/:id", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to delete company calendar event" });
   }
 });
-var calendar_default = router18;
+var calendar_default = router20;
 
 // server/routes/users.ts
 init_prisma();
-import { Router as Router19 } from "express";
+import { Router as Router21 } from "express";
 import multer4 from "multer";
 import path4 from "path";
-import ExcelJS2 from "exceljs";
+import ExcelJS3 from "exceljs";
 init_authorizationService();
 
 // server/utils/bulkUserImport.ts
 init_prisma();
-import ExcelJS from "exceljs";
+import ExcelJS2 from "exceljs";
 import { Readable } from "stream";
 var MAX_BULK_IMPORT_ROWS = 200;
 var MAX_BULK_IMPORT_FILE_BYTES = 2 * 1024 * 1024;
@@ -13021,7 +15698,7 @@ async function parseAndValidateBulkUsers(buffer, actor, fileExt) {
       "Legacy .xls format is not supported for security reasons. Please save the file as .xlsx or .csv and re-upload."
     );
   }
-  const workbook = new ExcelJS.Workbook();
+  const workbook = new ExcelJS2.Workbook();
   try {
     if (normalizedExt === ".csv" || !normalizedExt && !isZipXlsxBuffer(buffer)) {
       await workbook.csv.read(Readable.from(buffer));
@@ -13243,8 +15920,8 @@ async function parseAndValidateBulkUsers(buffer, actor, fileExt) {
 }
 
 // server/routes/users.ts
-var router19 = Router19();
-router19.use(requireTenantContext);
+var router21 = Router21();
+router21.use(requireTenantContext);
 var SeatLimitError = class extends Error {
   status;
   constructor(message) {
@@ -13289,7 +15966,7 @@ var bulkUpload = multer4({
   limits: { fileSize: MAX_BULK_IMPORT_FILE_BYTES }
 });
 var ALLOWED_BULK_EXTENSIONS = /* @__PURE__ */ new Set([".xlsx", ".csv"]);
-router19.get("/summary", requireAuth, async (req, res) => {
+router21.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -13297,7 +15974,7 @@ router19.get("/summary", requireAuth, async (req, res) => {
       return res.status(403).json({ error: "Forbidden: Insufficient privileges to view user summary metrics." });
     }
     const companyId = req.tenantId;
-    const [totalUsers, activeUsers, pendingUsers, deletedUsers, departmentGroups] = await Promise.all([
+    const [totalUsers, activeUsers, pendingUsers, deletedUsers, departmentGroups, companyRecord] = await Promise.all([
       prisma.user.count({ where: { companyId, deletedAt: null } }),
       prisma.user.count({ where: { companyId, isSignupCompleted: true, deletedAt: null } }),
       prisma.user.count({ where: { companyId, isSignupCompleted: false, deletedAt: null } }),
@@ -13306,6 +15983,10 @@ router19.get("/summary", requireAuth, async (req, res) => {
         by: ["department"],
         where: { companyId, deletedAt: null },
         _count: { id: true }
+      }),
+      prisma.company.findUnique({
+        where: { id: companyId },
+        select: { maxUsers: true }
       })
     ]);
     res.json({
@@ -13313,6 +15994,7 @@ router19.get("/summary", requireAuth, async (req, res) => {
       activeUsers,
       pendingUsers,
       deletedUsers,
+      maxUsers: companyRecord?.maxUsers ?? null,
       departmentCounts: departmentGroups.map((d) => ({
         department: d.department || "Unassigned",
         count: d._count.id
@@ -13323,7 +16005,7 @@ router19.get("/summary", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve user summary metrics" });
   }
 });
-router19.get("/", requireAuth, async (req, res) => {
+router21.get("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -13433,7 +16115,7 @@ router19.get("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve users" });
   }
 });
-router19.get("/management", requireAuth, requirePermission("add_user"), async (req, res) => {
+router21.get("/management", requireAuth, requirePermission("add_user"), async (req, res) => {
   try {
     const {
       search,
@@ -13577,7 +16259,7 @@ router19.get("/management", requireAuth, requirePermission("add_user"), async (r
     res.status(500).json({ error: "Failed to retrieve user directory" });
   }
 });
-router19.post("/pre-register", requireAuth, requirePermission("add_user"), async (req, res) => {
+router21.post("/pre-register", requireAuth, requirePermission("add_user"), async (req, res) => {
   try {
     const { name, email, phone, role, roleId, department, managerId, portalUrl: clientPortalUrl } = req.body;
     if (!name || typeof name !== "string" || name.trim().length < 2) {
@@ -13716,7 +16398,7 @@ router19.post("/pre-register", requireAuth, requirePermission("add_user"), async
     res.status(500).json({ error: "Failed to pre-register user" });
   }
 });
-router19.get("/bulk-template", requireAuth, requirePermission("add_user"), async (req, res) => {
+router21.get("/bulk-template", requireAuth, requirePermission("add_user"), async (req, res) => {
   try {
     const activeRoles = await prisma.role.findMany({
       where: { companyId: req.tenantId, isSuperAdmin: false, isActive: true },
@@ -13728,7 +16410,7 @@ router19.get("/bulk-template", requireAuth, requirePermission("add_user"), async
     const exampleRoleName = sanitizeSpreadsheetCell(
       assignableRoles[assignableRoles.length - 1]?.name || assignableRoles[0]?.name || "Employee"
     );
-    const wb = new ExcelJS2.Workbook();
+    const wb = new ExcelJS3.Workbook();
     const usersSheet = wb.addWorksheet("Users");
     usersSheet.addRow(["name", "email", "phone", "role", "department", "managerEmail"]);
     usersSheet.addRow([
@@ -13760,7 +16442,7 @@ router19.get("/bulk-template", requireAuth, requirePermission("add_user"), async
     res.status(500).json({ error: "Failed to generate bulk user template" });
   }
 });
-router19.post("/bulk-pre-register", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
+router21.post("/bulk-pre-register", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
   try {
     await new Promise((resolve, reject) => {
       bulkUpload.single("file")(req, res, (err) => {
@@ -13946,7 +16628,7 @@ router19.post("/bulk-pre-register", requireAuth, inviteBulkLimiter, requirePermi
     res.status(500).json({ error: "Failed to process bulk user pre-registration" });
   }
 });
-router19.post("/:id/resend-invite", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
+router21.post("/:id/resend-invite", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
   try {
     const targetUser = await prisma.user.findFirst({
       where: { id: req.params.id, companyId: req.tenantId },
@@ -13987,7 +16669,7 @@ router19.post("/:id/resend-invite", requireAuth, inviteBulkLimiter, requirePermi
     res.status(500).json({ error: "Failed to resend invitation email" });
   }
 });
-router19.post("/:id/reset-otp-limit", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
+router21.post("/:id/reset-otp-limit", requireAuth, inviteBulkLimiter, requirePermission("add_user"), async (req, res) => {
   try {
     const targetUser = await prisma.user.findFirst({
       where: { id: req.params.id, companyId: req.tenantId },
@@ -14020,7 +16702,7 @@ router19.post("/:id/reset-otp-limit", requireAuth, inviteBulkLimiter, requirePer
     res.status(500).json({ error: "Failed to reset verification OTP limit" });
   }
 });
-router19.patch("/:id/manager", requireAuth, requireCanManageUsers, async (req, res) => {
+router21.patch("/:id/manager", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const targetUserId = req.params.id;
     const { managerId } = req.body;
@@ -14101,7 +16783,7 @@ router19.patch("/:id/manager", requireAuth, requireCanManageUsers, async (req, r
     res.status(500).json({ error: "Failed to update reporting manager" });
   }
 });
-router19.patch("/:id/role", requireAuth, requireCanManageUsers, async (req, res) => {
+router21.patch("/:id/role", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const targetUserId = req.params.id;
     const { roleId, role } = req.body;
@@ -14164,7 +16846,7 @@ router19.patch("/:id/role", requireAuth, requireCanManageUsers, async (req, res)
     res.status(500).json({ error: "Failed to update user role" });
   }
 });
-router19.get("/profile", requireAuth, async (req, res) => {
+router21.get("/profile", requireAuth, async (req, res) => {
   try {
     const userId = req.user?.id;
     if (!userId) {
@@ -14378,9 +17060,9 @@ var handleProfileUpdate = async (req, res) => {
     res.status(500).json({ error: "Failed to update profile." });
   }
 };
-router19.patch("/profile", requireAuth, handleProfileUpdate);
-router19.put("/profile", requireAuth, handleProfileUpdate);
-router19.get("/:id", requireAuth, requirePermission("add_user"), async (req, res) => {
+router21.patch("/profile", requireAuth, handleProfileUpdate);
+router21.put("/profile", requireAuth, handleProfileUpdate);
+router21.get("/:id", requireAuth, requirePermission("add_user"), async (req, res) => {
   try {
     const targetUserId = req.params.id;
     const targetUser = await prisma.user.findFirst({
@@ -14429,7 +17111,7 @@ router19.get("/:id", requireAuth, requirePermission("add_user"), async (req, res
     res.status(500).json({ error: "Failed to retrieve user details" });
   }
 });
-router19.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
+router21.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const targetUserId = req.params.id;
     if (targetUserId === req.user.id) {
@@ -14460,6 +17142,10 @@ router19.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => 
     });
     invalidateAuthUserCache(targetUser.id);
     clearUserHierarchyCache(targetUser.id);
+    await removeUserPushSubscriptions({
+      companyId: req.tenantId,
+      userId: targetUser.id
+    });
     res.json({
       message: "User soft-deleted successfully",
       id: targetUser.id,
@@ -14470,7 +17156,7 @@ router19.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => 
     res.status(500).json({ error: "Failed to delete user" });
   }
 });
-router19.patch("/:id/restore", requireAuth, requireCanManageUsers, async (req, res) => {
+router21.patch("/:id/restore", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const targetUserId = req.params.id;
     const targetUser = await prisma.user.findFirst({
@@ -14512,6 +17198,10 @@ router19.patch("/:id/restore", requireAuth, requireCanManageUsers, async (req, r
     }
     invalidateAuthUserCache(targetUser.id);
     clearUserHierarchyCache(targetUser.id);
+    await removeUserPushSubscriptions({
+      companyId: req.tenantId,
+      userId: targetUser.id
+    });
     res.json({
       message: "User restored successfully",
       user: sanitizeUser(updatedUser)
@@ -14521,15 +17211,15 @@ router19.patch("/:id/restore", requireAuth, requireCanManageUsers, async (req, r
     res.status(500).json({ error: "Failed to restore user" });
   }
 });
-var users_default = router19;
+var users_default = router21;
 
 // server/routes/roles.ts
 init_prisma();
-import { Router as Router20 } from "express";
+import { Router as Router22 } from "express";
 init_authorizationService();
-var router20 = Router20();
-router20.use(requireTenantContext);
-router20.get("/", requireAuth, async (req, res) => {
+var router22 = Router22();
+router22.use(requireTenantContext);
+router22.get("/", requireAuth, async (req, res) => {
   try {
     const roles = await prisma.role.findMany({
       where: { companyId: req.tenantId, isSuperAdmin: false },
@@ -14556,7 +17246,7 @@ router20.get("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve role hierarchy configuration" });
   }
 });
-router20.get("/hierarchy", requireAuth, async (req, res) => {
+router22.get("/hierarchy", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     if (!isUnrestrictedUser(user) && !user.isExecutive) {
@@ -14600,7 +17290,7 @@ router20.get("/hierarchy", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve hierarchy tree" });
   }
 });
-router20.post("/", requireAuth, requireCanManageUsers, async (req, res) => {
+router22.post("/", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const { name, rank, isExecutive = false, canManageUsers = false, bypassPermissions = false } = req.body;
     if (!name || typeof name !== "string" || name.trim().length < 2) {
@@ -14649,7 +17339,7 @@ router20.post("/", requireAuth, requireCanManageUsers, async (req, res) => {
     res.status(500).json({ error: "Failed to create role" });
   }
 });
-router20.patch("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
+router22.patch("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, rank, isExecutive, canManageUsers, bypassPermissions, isActive } = req.body;
@@ -14718,7 +17408,7 @@ router20.patch("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
     res.status(500).json({ error: "Failed to update role" });
   }
 });
-router20.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
+router22.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => {
   try {
     const { id } = req.params;
     const role = await prisma.role.findFirst({
@@ -14754,13 +17444,13 @@ router20.delete("/:id", requireAuth, requireCanManageUsers, async (req, res) => 
     res.status(500).json({ error: "Failed to delete role" });
   }
 });
-var roles_default = router20;
+var roles_default = router22;
 
 // server/routes/permissions.ts
-import { Router as Router21 } from "express";
-var router21 = Router21();
-router21.use(requireTenantContext);
-router21.get("/configurations", requireAuth, async (req, res) => {
+import { Router as Router23 } from "express";
+var router23 = Router23();
+router23.use(requireTenantContext);
+router23.get("/configurations", requireAuth, async (req, res) => {
   try {
     const configurations = await getConfigurations(req.tenantId);
     res.json(configurations);
@@ -14772,7 +17462,7 @@ router21.get("/configurations", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to fetch configurations" });
   }
 });
-router21.post("/configurations", requireAuth, requireUnrestricted, async (req, res) => {
+router23.post("/configurations", requireAuth, requireUnrestricted, async (req, res) => {
   try {
     const { name, key } = req.body || {};
     const created = await createConfiguration(req.user, { name, key }, req.tenantId);
@@ -14785,7 +17475,7 @@ router21.post("/configurations", requireAuth, requireUnrestricted, async (req, r
     res.status(500).json({ error: "Failed to create configuration" });
   }
 });
-router21.get("/users/:userId", requireAuth, async (req, res) => {
+router23.get("/users/:userId", requireAuth, async (req, res) => {
   try {
     const result = await getTargetUserPermissions(req.user, req.params.userId);
     res.json(result);
@@ -14797,7 +17487,7 @@ router21.get("/users/:userId", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to fetch user permissions" });
   }
 });
-router21.put("/users/:userId", requireAuth, async (req, res) => {
+router23.put("/users/:userId", requireAuth, async (req, res) => {
   try {
     const body = req.body || {};
     let updates = [];
@@ -14818,17 +17508,17 @@ router21.put("/users/:userId", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to update user permissions" });
   }
 });
-var permissions_default = router21;
+var permissions_default = router23;
 
 // server/routes/leave.ts
 init_prisma();
-import { Router as Router22 } from "express";
+import { Router as Router24 } from "express";
 init_authorizationService();
-var router22 = Router22();
-router22.use(requireTenantContext);
+var router24 = Router24();
+router24.use(requireTenantContext);
 var LEAVE_TYPES = ["Annual Leave", "Sick Leave", "Personal Leave", "Unpaid Leave", "Other"];
 var DAY_TYPES = ["Full day", "Half day"];
-router22.get("/", requireAuth, async (req, res) => {
+router24.get("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -14952,7 +17642,7 @@ router22.get("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve leave requests" });
   }
 });
-router22.get("/approver", requireAuth, async (req, res) => {
+router24.get("/approver", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const approver = await getLeaveApprover(user.id);
@@ -14962,7 +17652,7 @@ router22.get("/approver", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to resolve leave approver" });
   }
 });
-router22.get("/summary", requireAuth, async (req, res) => {
+router24.get("/summary", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -15017,7 +17707,7 @@ router22.get("/summary", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to retrieve leave summary" });
   }
 });
-router22.post("/", requireAuth, async (req, res) => {
+router24.post("/", requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const ctx = await getUserHierarchyContext(user.id);
@@ -15136,7 +17826,7 @@ router22.post("/", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to submit leave request" });
   }
 });
-router22.post("/:id/decide", requireAuth, async (req, res) => {
+router24.post("/:id/decide", requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const user = req.user;
@@ -15249,17 +17939,17 @@ var handleWithdraw = async (req, res) => {
     res.status(500).json({ error: "Failed to withdraw leave request." });
   }
 };
-router22.post("/:id/withdraw", requireAuth, handleWithdraw);
-router22.delete("/:id/withdraw", requireAuth, handleWithdraw);
-router22.delete("/:id", requireAuth, handleWithdraw);
-var leave_default = router22;
+router24.post("/:id/withdraw", requireAuth, handleWithdraw);
+router24.delete("/:id/withdraw", requireAuth, handleWithdraw);
+router24.delete("/:id", requireAuth, handleWithdraw);
+var leave_default = router24;
 
 // server/routes/employeeCorner.ts
 init_prisma();
 import path5 from "path";
-import { Router as Router23 } from "express";
+import { Router as Router25 } from "express";
 import multer5 from "multer";
-import { z as z3 } from "zod";
+import { z as z5 } from "zod";
 
 // server/services/externalHrAdapter.ts
 function deriveMockEmployeeId(userId) {
@@ -15553,8 +18243,8 @@ async function generateExperienceLetterPdf(record) {
 }
 
 // server/routes/employeeCorner.ts
-var router23 = Router23();
-router23.use(requireTenantContext);
+var router25 = Router25();
+router25.use(requireTenantContext);
 var MAX_EXPERIENCE_PDF_BYTES = Math.floor(4.5 * 1024 * 1024);
 var upload3 = multer5({
   storage: multer5.memoryStorage(),
@@ -15564,22 +18254,22 @@ var upload3 = multer5({
 });
 var ALLOWED_STATUSES = ["NOT_ELIGIBLE", "PROCESSING", "AVAILABLE"];
 var ALLOWED_SOURCE_TYPES = ["GENERATED", "UPLOADED"];
-var ExperienceLetterUpsertSchema = z3.object({
-  employeeName: z3.string().trim().min(1, "Employee name is required").max(120, "Employee name max 120 characters"),
-  employeeId: z3.string().trim().min(1, "Employee ID is required").max(60, "Employee ID max 60 characters"),
-  designation: z3.string().trim().min(1, "Designation is required").max(120, "Designation max 120 characters"),
-  department: z3.string().trim().min(1, "Department is required").max(120, "Department max 120 characters"),
-  dateOfJoining: z3.string().min(1, "Date of joining is required"),
-  lastWorkingDate: z3.string().nullable().optional(),
-  letterIssueDate: z3.string().nullable().optional(),
-  status: z3.enum(ALLOWED_STATUSES),
-  sourceType: z3.enum(ALLOWED_SOURCE_TYPES),
-  remarks: z3.string().trim().max(1e3, "Remarks max 1000 characters").nullable().optional()
+var ExperienceLetterUpsertSchema = z5.object({
+  employeeName: z5.string().trim().min(1, "Employee name is required").max(120, "Employee name max 120 characters"),
+  employeeId: z5.string().trim().min(1, "Employee ID is required").max(60, "Employee ID max 60 characters"),
+  designation: z5.string().trim().min(1, "Designation is required").max(120, "Designation max 120 characters"),
+  department: z5.string().trim().min(1, "Department is required").max(120, "Department max 120 characters"),
+  dateOfJoining: z5.string().min(1, "Date of joining is required"),
+  lastWorkingDate: z5.string().nullable().optional(),
+  letterIssueDate: z5.string().nullable().optional(),
+  status: z5.enum(ALLOWED_STATUSES),
+  sourceType: z5.enum(ALLOWED_SOURCE_TYPES),
+  remarks: z5.string().trim().max(1e3, "Remarks max 1000 characters").nullable().optional()
 }).superRefine((data, ctx) => {
   const doj = new Date(data.dateOfJoining);
   if (Number.isNaN(doj.getTime())) {
     ctx.addIssue({
-      code: z3.ZodIssueCode.custom,
+      code: z5.ZodIssueCode.custom,
       message: "Invalid date of joining",
       path: ["dateOfJoining"]
     });
@@ -15588,13 +18278,13 @@ var ExperienceLetterUpsertSchema = z3.object({
     const lwd = new Date(data.lastWorkingDate);
     if (Number.isNaN(lwd.getTime())) {
       ctx.addIssue({
-        code: z3.ZodIssueCode.custom,
+        code: z5.ZodIssueCode.custom,
         message: "Invalid last working date",
         path: ["lastWorkingDate"]
       });
     } else if (!Number.isNaN(doj.getTime()) && lwd.getTime() < doj.getTime()) {
       ctx.addIssue({
-        code: z3.ZodIssueCode.custom,
+        code: z5.ZodIssueCode.custom,
         message: "Last working date cannot be earlier than date of joining",
         path: ["lastWorkingDate"]
       });
@@ -15604,7 +18294,7 @@ var ExperienceLetterUpsertSchema = z3.object({
     const issue = new Date(data.letterIssueDate);
     if (Number.isNaN(issue.getTime())) {
       ctx.addIssue({
-        code: z3.ZodIssueCode.custom,
+        code: z5.ZodIssueCode.custom,
         message: "Invalid letter issue date",
         path: ["letterIssueDate"]
       });
@@ -15719,7 +18409,7 @@ async function resolveManagedTargetUser(req, res, targetUserId) {
   }
   return targetUser;
 }
-router23.get("/profile", requireAuth, async (req, res) => {
+router25.get("/profile", requireAuth, async (req, res) => {
   try {
     const profile = await fetchExternalEmployeeProfile(req.user);
     return res.json(profile);
@@ -15728,7 +18418,7 @@ router23.get("/profile", requireAuth, async (req, res) => {
     return res.status(500).json({ error: "Failed to load employee profile." });
   }
 });
-router23.get("/experience-letter", requireAuth, async (req, res) => {
+router25.get("/experience-letter", requireAuth, async (req, res) => {
   try {
     const record = await prisma.experienceLetter.findFirst({
       where: { userId: req.user.id, companyId: req.tenantId }
@@ -15754,7 +18444,7 @@ router23.get("/experience-letter", requireAuth, async (req, res) => {
     return res.status(500).json({ error: "Failed to load experience letter status." });
   }
 });
-router23.get("/experience-letter/pdf", requireAuth, async (req, res) => {
+router25.get("/experience-letter/pdf", requireAuth, async (req, res) => {
   try {
     const inline = req.query.inline === "true";
     const record = await prisma.experienceLetter.findFirst({
@@ -15786,7 +18476,7 @@ router23.get("/experience-letter/pdf", requireAuth, async (req, res) => {
     return res.status(500).json({ error: "Failed to generate experience letter PDF." });
   }
 });
-router23.get(
+router25.get(
   "/admin/experience-letters",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -15854,7 +18544,7 @@ router23.get(
     }
   }
 );
-router23.put(
+router25.put(
   "/admin/experience-letters/:userId",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -15931,7 +18621,7 @@ router23.put(
     }
   }
 );
-router23.post(
+router25.post(
   "/admin/experience-letters/:userId/upload",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -15996,7 +18686,7 @@ router23.post(
     }
   }
 );
-router23.get(
+router25.get(
   "/admin/experience-letters/:userId/pdf",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -16036,7 +18726,7 @@ router23.get(
     }
   }
 );
-router23.delete(
+router25.delete(
   "/admin/experience-letters/:userId/pdf",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -16081,7 +18771,7 @@ async function getAssetStatusPayload(companyId) {
     hasStamp: keys.has(STAMP_CONFIG_KEY)
   };
 }
-router23.get(
+router25.get(
   "/admin/experience-letter-assets",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -16094,7 +18784,7 @@ router23.get(
     }
   }
 );
-router23.get(
+router25.get(
   "/admin/experience-letter-assets/:assetType/image",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -16123,7 +18813,7 @@ router23.get(
     }
   }
 );
-router23.post(
+router25.post(
   "/admin/experience-letter-assets/:assetType",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -16172,7 +18862,7 @@ router23.post(
     }
   }
 );
-router23.delete(
+router25.delete(
   "/admin/experience-letter-assets/:assetType",
   requireAuth,
   requireEmployeeCornerAdmin,
@@ -16200,12 +18890,420 @@ router23.delete(
     }
   }
 );
-var employeeCorner_default = router23;
+var employeeCorner_default = router25;
+
+// server/routes/attendance.ts
+init_prisma();
+import { Router as Router26 } from "express";
+
+// server/services/hrmsClient.ts
+var HrmsClientError = class extends Error {
+  statusCode;
+  constructor(statusCode, message) {
+    super(message);
+    this.name = "HrmsClientError";
+    this.statusCode = statusCode;
+  }
+};
+async function postHrmsApi(endpointPath, payload) {
+  const rawBaseUrl = process.env.HRMS_API_BASE_URL || process.env.ATTENDANCE_API_URL || "";
+  const rawToken = process.env.HRMS_SECURITY_TOKEN || process.env.ATTENDANCE_SECURITY_TOKEN || "";
+  const baseUrl = rawBaseUrl.trim().replace(/\/+$/, "");
+  const securityToken = rawToken.trim();
+  if (!baseUrl || !securityToken) {
+    throw new HrmsClientError(
+      503,
+      "HRMS API base URL or security token is not configured on the server."
+    );
+  }
+  const normalizedPath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+  const targetUrl = baseUrl.endsWith(normalizedPath) ? baseUrl : `${baseUrl}${normalizedPath}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15e3);
+  let upstreamRes;
+  try {
+    upstreamRes = await fetch(targetUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...payload,
+        security_token: securityToken
+      }),
+      signal: controller.signal
+    });
+  } catch (err) {
+    const isTimeout = err?.name === "AbortError";
+    console.error("[HRMS Client] Request failed:", err?.message || err);
+    throw new HrmsClientError(
+      isTimeout ? 504 : 502,
+      isTimeout ? "HRMS service timed out. Please try again." : "Unable to reach HRMS service."
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  const data = await upstreamRes.json().catch(() => null);
+  if (!upstreamRes.ok || !data || data.success !== true) {
+    const upstreamMsg = typeof data?.message === "string" && data.message || typeof data?.error === "string" && data.error || "Failed to fetch data from HRMS service.";
+    throw new HrmsClientError(upstreamRes.ok ? 502 : upstreamRes.status, upstreamMsg);
+  }
+  return data;
+}
+
+// server/routes/attendance.ts
+var router26 = Router26();
+var ALLOWED_VIEW_OTHER_ROLES = /* @__PURE__ */ new Set(["HR", "CTO", "CEO"]);
+function normalizeContact(phone) {
+  if (!phone) return null;
+  let digits = String(phone).replace(/\D/g, "");
+  if (digits.length > 10 && digits.startsWith("91")) {
+    digits = digits.slice(2);
+  } else if (digits.length === 11 && digits.startsWith("0")) {
+    digits = digits.slice(1);
+  }
+  return /^\d{10}$/.test(digits) ? digits : null;
+}
+function canViewOtherAttendance(user) {
+  const roleName = (user.roleDefinition?.name || user.role || "").trim().toUpperCase();
+  return ALLOWED_VIEW_OTHER_ROLES.has(roleName);
+}
+function getTodayIST() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: process.env.APP_TIMEZONE || "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(/* @__PURE__ */ new Date());
+}
+function isValidYmd(val) {
+  return typeof val === "string" && /^\d{4}-\d{2}-\d{2}$/.test(val.trim());
+}
+router26.get("/meta", async (req, res) => {
+  try {
+    const user = req.user;
+    if (!user) return res.status(401).json({ error: "Unauthorized" });
+    const companyId = req.tenantId;
+    const selfRecord = await prisma.user.findFirst({
+      where: { id: user.id, companyId, deletedAt: null },
+      select: {
+        id: true,
+        phone: true,
+        role: true,
+        roleDefinition: { select: { name: true } }
+      }
+    });
+    if (!selfRecord) {
+      return res.status(404).json({ error: "User not found" });
+    }
+    const canViewOthers = canViewOtherAttendance(selfRecord);
+    const selfHasPhone = Boolean(normalizeContact(selfRecord.phone));
+    if (!canViewOthers) {
+      return res.json({ canViewOthers: false, selfHasPhone });
+    }
+    const companyUsers = await prisma.user.findMany({
+      where: { companyId, deletedAt: null },
+      orderBy: { name: "asc" },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        department: true,
+        phone: true,
+        roleDefinition: { select: { name: true } }
+      }
+    });
+    const employees = companyUsers.map((u) => ({
+      id: u.id,
+      name: u.name,
+      role: u.roleDefinition?.name || u.role,
+      department: u.department,
+      hasPhone: Boolean(normalizeContact(u.phone))
+    }));
+    return res.json({ canViewOthers: true, selfHasPhone, employees });
+  } catch (err) {
+    console.error("[Attendance] Failed to load meta:", err);
+    return res.status(500).json({ error: "Failed to load attendance metadata." });
+  }
+});
+router26.post("/fetch", async (req, res) => {
+  try {
+    const user = req.user;
+    if (!user) return res.status(401).json({ error: "Unauthorized" });
+    const companyId = req.tenantId;
+    const {
+      mode = "self",
+      targetUserId,
+      from_date,
+      to_date,
+      status = "all",
+      per_page = 50,
+      page = 1
+    } = req.body || {};
+    const selfRecord = await prisma.user.findFirst({
+      where: { id: user.id, companyId, deletedAt: null },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        department: true,
+        phone: true,
+        roleDefinition: { select: { name: true } }
+      }
+    });
+    if (!selfRecord) {
+      return res.status(404).json({ error: "User not found" });
+    }
+    const canViewOthers = canViewOtherAttendance(selfRecord);
+    const wantsOther = mode === "employee" && typeof targetUserId === "string" && targetUserId.trim() !== "" && targetUserId !== user.id || typeof targetUserId === "string" && targetUserId.trim() !== "" && targetUserId !== user.id;
+    if (wantsOther && !canViewOthers) {
+      return res.status(403).json({
+        error: "Forbidden: Only HR, CTO, or CEO can view another employee\u2019s attendance."
+      });
+    }
+    let targetUser = selfRecord;
+    if (wantsOther) {
+      const resolved = await prisma.user.findFirst({
+        where: { id: String(targetUserId).trim(), companyId, deletedAt: null },
+        select: {
+          id: true,
+          name: true,
+          role: true,
+          department: true,
+          phone: true,
+          roleDefinition: { select: { name: true } }
+        }
+      });
+      if (!resolved) {
+        return res.status(404).json({ error: "Target employee not found in this company." });
+      }
+      targetUser = resolved;
+    }
+    const contact = normalizeContact(targetUser.phone);
+    if (!contact) {
+      return res.status(400).json({
+        error: targetUser.id === user.id ? "No valid 10-digit mobile number is linked to your profile." : `No valid 10-digit mobile number is linked for ${targetUser.name}.`
+      });
+    }
+    const todayStr = getTodayIST();
+    const resolvedFrom = isValidYmd(from_date) ? from_date.trim() : todayStr;
+    const resolvedTo = isValidYmd(to_date) ? to_date.trim() : resolvedFrom;
+    if (resolvedTo < resolvedFrom) {
+      return res.status(400).json({ error: "to_date cannot be earlier than from_date." });
+    }
+    const parsedPerPage = Math.min(Math.max(1, Number(per_page) || 50), 100);
+    const parsedPage = Math.max(1, Number(page) || 1);
+    const resolvedStatus = typeof status === "string" && status.trim() ? status.trim() : "all";
+    const upstream = await postHrmsApi("/api/v1/attendance/fetch", {
+      contact,
+      scope: "self",
+      from_date: resolvedFrom,
+      to_date: resolvedTo,
+      status: resolvedStatus,
+      per_page: parsedPerPage,
+      page: parsedPage
+    });
+    const summary = upstream.summary || {};
+    const pagination = upstream.pagination || {};
+    const rawRows = Array.isArray(upstream.data) ? upstream.data : [];
+    return res.json({
+      targetUser: {
+        id: targetUser.id,
+        name: targetUser.name,
+        role: targetUser.roleDefinition?.name || targetUser.role,
+        department: targetUser.department
+      },
+      dateRange: upstream.date_range ?? {
+        from_date: resolvedFrom,
+        to_date: resolvedTo
+      },
+      summary: {
+        totalRecords: Number(summary.total_records ?? 0),
+        presentDays: Number(summary.present_days ?? 0),
+        lateDays: Number(summary.late_days ?? 0),
+        leaveDays: Number(summary.leave_days ?? 0),
+        totalHours: Number(summary.total_hours ?? 0)
+      },
+      records: rawRows.map((row) => ({
+        id: row.id,
+        date: row.date,
+        entryTime: row.entry_time ?? null,
+        exitTime: row.exit_time ?? null,
+        duration: row.duration ?? null,
+        lateMinutes: Number(row.late_minutes ?? 0),
+        inOutStatus: row.in_out_status ?? null,
+        location: row.geo_name ?? null,
+        userName: row.user_name ?? targetUser.name
+      })),
+      pagination: {
+        currentPage: Number(pagination.current_page ?? parsedPage),
+        perPage: Number(pagination.per_page ?? parsedPerPage),
+        total: Number(pagination.total ?? rawRows.length),
+        lastPage: Number(pagination.last_page ?? 1)
+      }
+    });
+  } catch (err) {
+    if (err instanceof HrmsClientError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    console.error("[Attendance] Unexpected proxy error:", err?.message || err);
+    return res.status(500).json({ error: "Failed to fetch attendance data." });
+  }
+});
+var attendance_default = router26;
+
+// server/routes/payslips.ts
+init_prisma();
+import { Router as Router27 } from "express";
+var router27 = Router27();
+function getCurrentMonthYearIST() {
+  const now = /* @__PURE__ */ new Date();
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: process.env.APP_TIMEZONE || "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit"
+  }).formatToParts(now);
+  const year = Number(parts.find((p) => p.type === "year")?.value || now.getFullYear());
+  const month = Number(parts.find((p) => p.type === "month")?.value || now.getMonth() + 1);
+  return { month, year };
+}
+function normalizePayslipItem(raw, fallbackCompanyName) {
+  if (!raw || typeof raw !== "object") return null;
+  return {
+    source: raw.source ?? null,
+    id: raw.id ?? null,
+    ref_no: raw.ref_no ?? null,
+    generated_date: raw.generated_date ?? null,
+    user_id: raw.user_id ?? null,
+    company_name: raw.company_name || fallbackCompanyName || null,
+    company_subtitle: raw.company_subtitle ?? null,
+    company_address: raw.company_address ?? null,
+    company_phone: raw.company_phone ?? null,
+    company_email: raw.company_email ?? null,
+    employee: raw.employee ? {
+      name: raw.employee.name ?? null,
+      contact: raw.employee.contact ?? null,
+      email: raw.employee.email ?? null,
+      gen_id: raw.employee.gen_id ?? null,
+      role_id: raw.employee.role_id ?? null,
+      role_name: raw.employee.role_name ?? null,
+      designation: raw.employee.designation ?? null,
+      bank_name: raw.employee.bank_name ?? null,
+      bank_account_no: raw.employee.bank_account_no ?? null,
+      bank_ifsc: raw.employee.bank_ifsc ?? null,
+      payment_mode: raw.employee.payment_mode ?? null
+    } : null,
+    period: raw.period ? {
+      month: raw.period.month,
+      year: raw.period.year,
+      month_name: raw.period.month_name
+    } : null,
+    attendance_summary: raw.attendance_summary ?? null,
+    earnings: raw.earnings ?? null,
+    deductions: raw.deductions ?? null,
+    net_salary: Number(raw.net_salary ?? 0),
+    status: raw.status ?? null,
+    payslip_token: raw.payslip_token ?? null,
+    pdf_url: raw.pdf_url ?? null,
+    ref_fields: {
+      bank_name: raw.bank_name ?? raw.employee?.bank_name ?? null,
+      bank_account_no: raw.bank_account_no ?? raw.employee?.bank_account_no ?? null,
+      bank_ifsc: raw.bank_ifsc ?? raw.employee?.bank_ifsc ?? null,
+      payment_mode: raw.payment_mode ?? raw.employee?.payment_mode ?? null
+    }
+  };
+}
+async function fetchSelfPayslipFromHrms(req) {
+  const user = req.user;
+  if (!user) throw new HrmsClientError(401, "Unauthorized");
+  const companyId = req.tenantId;
+  const selfRecord = await prisma.user.findFirst({
+    where: { id: user.id, companyId, deletedAt: null },
+    select: {
+      id: true,
+      name: true,
+      phone: true,
+      company: { select: { name: true } }
+    }
+  });
+  if (!selfRecord) {
+    throw new HrmsClientError(404, "User not found");
+  }
+  const contact = normalizeContact(selfRecord.phone);
+  if (!contact) {
+    throw new HrmsClientError(400, "No valid 10-digit mobile number is linked to your profile.");
+  }
+  const defaults = getCurrentMonthYearIST();
+  const rawMonth = Number(req.body?.month ?? req.query?.month ?? defaults.month);
+  const rawYear = Number(req.body?.year ?? req.query?.year ?? defaults.year);
+  const month = Number.isInteger(rawMonth) && rawMonth >= 1 && rawMonth <= 12 ? rawMonth : defaults.month;
+  const year = Number.isInteger(rawYear) && rawYear >= 2e3 && rawYear <= 2100 ? rawYear : defaults.year;
+  const upstream = await postHrmsApi("/api/v1/payslip/fetch", {
+    contact,
+    scope: "self",
+    month,
+    year
+  });
+  const rows = Array.isArray(upstream?.data) ? upstream.data : [];
+  if (rows.length === 0) {
+    return { found: false, payslip: null, month, year };
+  }
+  const normalized = normalizePayslipItem(rows[0], selfRecord.company?.name);
+  return { found: Boolean(normalized), payslip: normalized, month, year };
+}
+router27.post("/fetch", async (req, res) => {
+  try {
+    const result = await fetchSelfPayslipFromHrms(req);
+    return res.json({ found: result.found, payslip: result.payslip });
+  } catch (err) {
+    if (err instanceof HrmsClientError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    console.error("[Payslips] Failed to fetch payslip:", err?.message || err);
+    return res.status(500).json({ error: "Failed to fetch salary payslip." });
+  }
+});
+router27.post("/download", async (req, res) => {
+  try {
+    const result = await fetchSelfPayslipFromHrms(req);
+    if (!result.found || !result.payslip) {
+      return res.status(404).json({ error: "No salary payslip found for the selected period." });
+    }
+    const pdfUrl = result.payslip.pdf_url;
+    if (typeof pdfUrl === "string" && /^https?:\/\//i.test(pdfUrl.trim())) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15e3);
+      try {
+        const pdfRes = await fetch(pdfUrl.trim(), { signal: controller.signal });
+        if (pdfRes.ok) {
+          const arrayBuf = await pdfRes.arrayBuffer();
+          const filename = `Payslip_${result.year}_${String(result.month).padStart(2, "0")}.pdf`;
+          res.setHeader("Content-Type", "application/pdf");
+          res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+          return res.send(Buffer.from(arrayBuf));
+        }
+      } catch (pdfErr) {
+        console.error("[Payslips] Upstream PDF stream failed:", pdfErr?.message || pdfErr);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+    return res.json({
+      mode: "print_client",
+      payslip: result.payslip
+    });
+  } catch (err) {
+    if (err instanceof HrmsClientError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    console.error("[Payslips] Failed to download payslip:", err?.message || err);
+    return res.status(500).json({ error: "Failed to download salary payslip." });
+  }
+});
+var payslips_default = router27;
 
 // server/routes/superAdmin.ts
 init_prisma();
-import { Router as Router24 } from "express";
-import { z as z4 } from "zod";
+import { Router as Router28 } from "express";
+import { z as z6 } from "zod";
 
 // server/services/companyProvisioner.ts
 async function provisionDefaultCompanyRoles(tx, companyId) {
@@ -16258,8 +19356,8 @@ async function provisionDefaultCompanyRoles(tx, companyId) {
 }
 
 // server/routes/superAdmin.ts
-var router24 = Router24();
-router24.use(requireSuperAdmin);
+var router28 = Router28();
+router28.use(requireSuperAdmin);
 var SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 var ALLOWED_COMPANY_STATUSES = ["ACTIVE", "SUSPENDED"];
 function parsePositiveIntId(raw) {
@@ -16269,50 +19367,51 @@ function parsePositiveIntId(raw) {
   const parsed = Number(raw);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
-var CreateCompanySchema = z4.object({
-  name: z4.string().trim().min(2, "Company name must be at least 2 characters").max(120, "Company name max 120 characters"),
-  slug: z4.string().trim().toLowerCase().min(2, "Slug must be at least 2 characters").max(80, "Slug max 80 characters").regex(SLUG_REGEX, "Slug must contain only lowercase letters, numbers, and hyphens"),
-  contactEmail: z4.string().trim().optional().nullable(),
-  contactPhone: z4.string().trim().optional().nullable(),
-  address: z4.string().trim().max(500).optional().nullable(),
-  maxUsers: z4.number().int().min(1).nullable().optional(),
-  adminName: z4.string().trim().min(1, "Admin name is required").max(120),
-  adminEmail: z4.string().trim().min(1, "Admin email is required"),
-  adminPassword: z4.string().min(1, "Admin password is required"),
-  adminPhone: z4.string().trim().optional().nullable()
+var CreateCompanySchema = z6.object({
+  name: z6.string().trim().min(2, "Company name must be at least 2 characters").max(120, "Company name max 120 characters"),
+  slug: z6.string().trim().toLowerCase().min(2, "Slug must be at least 2 characters").max(80, "Slug max 80 characters").regex(SLUG_REGEX, "Slug must contain only lowercase letters, numbers, and hyphens"),
+  contactEmail: z6.string().trim().optional().nullable(),
+  contactPhone: z6.string().trim().optional().nullable(),
+  address: z6.string().trim().max(500).optional().nullable(),
+  maxUsers: z6.number().int().min(1).nullable().optional(),
+  employeeCornerEnabled: z6.boolean().optional(),
+  adminName: z6.string().trim().min(1, "Admin name is required").max(120),
+  adminEmail: z6.string().trim().min(1, "Admin email is required"),
+  adminPassword: z6.string().min(1, "Admin password is required"),
+  adminPhone: z6.string().trim().optional().nullable()
 });
-var UpdateCompanySchema = z4.object({
-  name: z4.string().trim().min(2).max(120).optional(),
-  slug: z4.string().trim().toLowerCase().min(2).max(80).regex(SLUG_REGEX, "Slug must contain only lowercase letters, numbers, and hyphens").optional(),
-  contactEmail: z4.string().trim().optional().nullable(),
-  contactPhone: z4.string().trim().optional().nullable(),
-  address: z4.string().trim().max(500).optional().nullable(),
-  logoUrl: z4.string().trim().max(500).optional().nullable(),
-  maxUsers: z4.number().int().min(1).nullable().optional(),
-  status: z4.enum(ALLOWED_COMPANY_STATUSES).optional()
+var UpdateCompanySchema = z6.object({
+  name: z6.string().trim().min(2).max(120).optional(),
+  slug: z6.string().trim().toLowerCase().min(2).max(80).regex(SLUG_REGEX, "Slug must contain only lowercase letters, numbers, and hyphens").optional(),
+  contactEmail: z6.string().trim().optional().nullable(),
+  contactPhone: z6.string().trim().optional().nullable(),
+  address: z6.string().trim().max(500).optional().nullable(),
+  logoUrl: z6.string().trim().max(500).optional().nullable(),
+  maxUsers: z6.number().int().min(1).nullable().optional(),
+  status: z6.enum(ALLOWED_COMPANY_STATUSES).optional(),
+  employeeCornerEnabled: z6.boolean().optional()
 });
-var CreateCompanyAdminSchema = z4.object({
-  name: z4.string().trim().min(1, "Name is required").max(120),
-  email: z4.string().trim().min(1, "Email is required"),
-  password: z4.string().min(1, "Password is required"),
-  phone: z4.string().trim().optional().nullable()
+var CreateCompanyAdminSchema = z6.object({
+  name: z6.string().trim().min(1, "Name is required").max(120),
+  email: z6.string().trim().min(1, "Email is required"),
+  password: z6.string().min(1, "Password is required"),
+  phone: z6.string().trim().optional().nullable()
 });
-var SANITIZED_USER_SELECT = {
+var ADMIN_SUMMARY_SELECT = {
   id: true,
-  companyId: true,
   name: true,
   email: true,
-  phone: true,
-  role: true,
-  roleId: true,
-  department: true,
-  avatarUrl: true,
   isSignupCompleted: true,
-  deletedAt: true,
   createdAt: true,
-  updatedAt: true
+  roleDefinition: {
+    select: {
+      id: true,
+      name: true,
+      isSystemRole: true
+    }
+  }
 };
-router24.get("/companies", async (req, res) => {
+router28.get("/companies", async (req, res) => {
   try {
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
     const statusParam = typeof req.query.status === "string" ? req.query.status.trim().toUpperCase() : "";
@@ -16382,7 +19481,7 @@ router24.get("/companies", async (req, res) => {
     return res.status(500).json({ error: "Failed to load companies." });
   }
 });
-router24.post("/companies", async (req, res) => {
+router28.post("/companies", async (req, res) => {
   try {
     const parsed = CreateCompanySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -16432,10 +19531,12 @@ router24.post("/companies", async (req, res) => {
           contactEmail: data.contactEmail ? normalizeEmail(data.contactEmail) : null,
           contactPhone: data.contactPhone ? normalizePhone(data.contactPhone) : null,
           address: data.address || null,
-          maxUsers: data.maxUsers ?? null
+          maxUsers: data.maxUsers ?? null,
+          employeeCornerEnabled: data.employeeCornerEnabled ?? true
         }
       });
       const { adminRole, roles } = await provisionDefaultCompanyRoles(tx, company.id);
+      await ensureCompanyCanonicalPermissions(company.id, tx);
       const admin = await tx.user.create({
         data: {
           companyId: company.id,
@@ -16447,7 +19548,7 @@ router24.post("/companies", async (req, res) => {
           roleId: adminRole.id,
           isSignupCompleted: true
         },
-        select: SANITIZED_USER_SELECT
+        select: ADMIN_SUMMARY_SELECT
       });
       return { company, rolesCount: roles.length, admin };
     });
@@ -16460,48 +19561,52 @@ router24.post("/companies", async (req, res) => {
     return res.status(500).json({ error: "Failed to create company." });
   }
 });
-router24.get("/companies/:companyId", async (req, res) => {
+router28.get("/companies/:companyId", async (req, res) => {
   try {
     const companyId = parsePositiveIntId(req.params.companyId);
     if (companyId === null) {
       return res.status(400).json({ error: "Invalid company ID." });
     }
-    const rawPage = Number.parseInt(String(req.query.page || "1"), 10);
-    const rawLimit = Number.parseInt(String(req.query.limit || "20"), 10);
-    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
-    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, rawLimit)) : 20;
-    const skip = (page - 1) * limit;
     const company = await prisma.company.findUnique({
       where: { id: companyId }
     });
     if (!company) {
       return res.status(404).json({ error: "Company not found." });
     }
-    const [roles, totalUsers, users, projectCount] = await Promise.all([
+    const [roles, totalUsers, admins, projectCount] = await Promise.all([
       prisma.role.findMany({
         where: { companyId, isSuperAdmin: false },
         orderBy: [{ rank: "asc" }, { name: "asc" }]
       }),
       prisma.user.count({ where: { companyId, deletedAt: null } }),
       prisma.user.findMany({
-        where: { companyId, deletedAt: null },
+        where: {
+          companyId,
+          deletedAt: null,
+          roleDefinition: {
+            companyId,
+            isSuperAdmin: false,
+            canManageUsers: true
+          }
+        },
         orderBy: { createdAt: "desc" },
-        skip,
-        take: limit,
-        select: SANITIZED_USER_SELECT
+        select: ADMIN_SUMMARY_SELECT
       }),
       prisma.project.count({ where: { companyId } })
     ]);
+    const counts = {
+      users: totalUsers,
+      projects: projectCount,
+      roles: roles.length
+    };
     return res.json({
-      company,
-      roles,
-      users: {
-        items: users,
-        total: totalUsers,
-        page,
-        limit,
-        totalPages: Math.max(1, Math.ceil(totalUsers / limit))
+      company: {
+        ...company,
+        _count: counts
       },
+      _count: counts,
+      roles,
+      admins,
       projectCount
     });
   } catch (error) {
@@ -16509,7 +19614,7 @@ router24.get("/companies/:companyId", async (req, res) => {
     return res.status(500).json({ error: "Failed to load company details." });
   }
 });
-router24.patch("/companies/:companyId", async (req, res) => {
+router28.patch("/companies/:companyId", async (req, res) => {
   try {
     const companyId = parsePositiveIntId(req.params.companyId);
     if (companyId === null) {
@@ -16556,11 +19661,17 @@ router24.patch("/companies/:companyId", async (req, res) => {
     if (data.logoUrl !== void 0) updatePayload.logoUrl = data.logoUrl || null;
     if (data.maxUsers !== void 0) updatePayload.maxUsers = data.maxUsers;
     if (data.status !== void 0) updatePayload.status = data.status;
+    if (data.employeeCornerEnabled !== void 0) {
+      updatePayload.employeeCornerEnabled = data.employeeCornerEnabled;
+    }
     const updated = await prisma.company.update({
       where: { id: companyId },
       data: updatePayload
     });
-    if (data.status !== void 0 && data.status !== existing.status) {
+    if (data.status === "SUSPENDED" && existing.status !== "SUSPENDED") {
+      await removeCompanyPushSubscriptions(companyId);
+    }
+    if (data.status !== void 0 && data.status !== existing.status || data.employeeCornerEnabled !== void 0) {
       invalidateAuthCacheForCompany(companyId);
     }
     return res.json({ company: updated });
@@ -16572,7 +19683,7 @@ router24.patch("/companies/:companyId", async (req, res) => {
     return res.status(500).json({ error: "Failed to update company." });
   }
 });
-router24.post("/companies/:companyId/admins", async (req, res) => {
+router28.post("/companies/:companyId/admins", async (req, res) => {
   try {
     const companyId = parsePositiveIntId(req.params.companyId);
     if (companyId === null) {
@@ -16655,7 +19766,7 @@ router24.post("/companies/:companyId/admins", async (req, res) => {
         roleId: adminRole.id,
         isSignupCompleted: true
       },
-      select: SANITIZED_USER_SELECT
+      select: ADMIN_SUMMARY_SELECT
     });
     return res.status(201).json({ admin });
   } catch (error) {
@@ -16666,7 +19777,7 @@ router24.post("/companies/:companyId/admins", async (req, res) => {
     return res.status(500).json({ error: "Failed to create company admin." });
   }
 });
-var superAdmin_default = router24;
+var superAdmin_default = router28;
 
 // server/services/reminderService.ts
 init_prisma();
@@ -16748,10 +19859,8 @@ async function processDueReminders() {
 }
 
 // server.ts
-if (!process.env.DATABASE_URL || !process.env.APP_URL) {
-  dotenv2.config({ path: path6.join(process.cwd(), "backend", ".env") });
-  dotenv2.config({ path: path6.join(process.cwd(), ".env") });
-}
+dotenv2.config({ path: path6.join(process.cwd(), "backend", ".env") });
+dotenv2.config({ path: path6.join(process.cwd(), ".env") });
 dotenv2.config();
 var app = express();
 app.set("trust proxy", 1);
@@ -16834,9 +19943,9 @@ app.post("/api/internal/process-reminders", async (req, res) => {
   const secret = process.env.CRON_SECRET;
   const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
   const expectedHeader = secret ? `Bearer ${secret}` : "";
-  const isAuthorized = Boolean(secret) && authHeader.length > 0 && crypto4.timingSafeEqual(
-    crypto4.createHash("sha256").update(authHeader).digest(),
-    crypto4.createHash("sha256").update(expectedHeader).digest()
+  const isAuthorized = Boolean(secret) && authHeader.length > 0 && crypto7.timingSafeEqual(
+    crypto7.createHash("sha256").update(authHeader).digest(),
+    crypto7.createHash("sha256").update(expectedHeader).digest()
   );
   if (!isAuthorized) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -16866,6 +19975,8 @@ app.use("/api/users", requireTenantContext, users_default);
 app.use("/api/roles", requireTenantContext, roles_default);
 app.use("/api/permissions", requireTenantContext, permissions_default);
 app.use("/api/notifications", requireTenantContext, notifications_default);
+app.use("/api/push", requireTenantContext, push_default);
+app.use("/api/calls", requireTenantContext, calls_default);
 app.use("/api", requireTenantContext, chat_default);
 app.use("/api/approvals", requireTenantContext, approvals_default);
 app.use("/api/projects", requireTenantContext, baselines_default);
@@ -16874,7 +19985,9 @@ app.use("/api/projects", requireTenantContext, budget_default);
 app.use("/api/portfolio", requireTenantContext, portfolio_default);
 app.use("/api", requireTenantContext, documents_default);
 app.use("/api/leave", requireTenantContext, leave_default);
-app.use("/api/employee-corner", requireTenantContext, employeeCorner_default);
+app.use("/api/employee-corner", requireTenantContext, requireEmployeeCornerEnabled, employeeCorner_default);
+app.use("/api/attendance", requireTenantContext, attendance_default);
+app.use("/api/payslips", requireTenantContext, payslips_default);
 app.use((err, _req, res, _next) => {
   console.error("[Server Error]:", err);
   if (err?.message === "Not allowed by CORS") {
