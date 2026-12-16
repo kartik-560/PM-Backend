@@ -4512,6 +4512,7 @@ router2.get("/me", async (req, res) => {
       }) : Promise.resolve(0)
     ]);
     res.json({
+      token: signSessionToken(req.user.id),
       currentUser: {
         ...req.user,
         desktopPushEnabled: pushSubscriptionCount > 0

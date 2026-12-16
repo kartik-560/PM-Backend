@@ -131,6 +131,7 @@ router.get("/me", async (req: AuthRequest, res: Response) => {
     ]);
 
     res.json({
+      token: signSessionToken(req.user.id),
       currentUser: {
         ...req.user,
         desktopPushEnabled: pushSubscriptionCount > 0,
