@@ -184,6 +184,34 @@ router.post('/phases/:id/archive', requireAuth, async (req: AuthRequest, res: Re
   }
 });
 
+// POST /api/phases/:id/unarchive - Restore archived phase to active
+router.post('/phases/:id/unarchive', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const user = req.user!;
+    const ctx = await getUserHierarchyContext(user.id);
+    const phase = await prisma.phase.findFirst({
+      where: { id, project: { companyId: req.tenantId! } },
+      include: { project: true },
+    });
+    if (!phase) {
+      return res.status(404).json({ error: 'Phase not found' });
+    }
+
+    if (!canManageProject(ctx, phase.project)) {
+      return res.status(403).json({ error: 'Forbidden: You can only unarchive phases on projects you own or manage.' });
+    }
+
+    const updated = await prisma.phase.update({
+      where: { id },
+      data: { isArchived: false },
+    });
+    res.json({ message: 'Phase unarchived successfully', phase: updated });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to unarchive phase' });
+  }
+});
+
 // DELETE /api/phases/:id - Attempting delete when tasks exist
 router.delete('/phases/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {

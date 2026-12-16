@@ -64,12 +64,17 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       const ctx = await getUserHierarchyContext(user.id);
       const visibleProjectIds = ctx.authorizedProjectIds;
 
-      // Concurrently fetch independent root data: notifications, pending quality checks, projects tree, and workload user IDs
+      const isCeoOrExec =
+        ctx.isExecutive || String(user.role || '').trim().toUpperCase() === 'CEO';
+
+      // Concurrently fetch independent root data: notifications, pending quality checks, projects tree, workload user IDs, and company-wide active task counts
       const [
         notifications,
         pendingQualityChecks,
         projects,
         visibleWorkloadUserIds,
+        projectActiveTasksCount,
+        generalActiveTasksCount,
       ] = await Promise.all([
         // 1. Direct Notifications for user
         prisma.notification.findMany({
@@ -180,6 +185,25 @@ router.get('/', async (req: AuthRequest, res: Response) => {
         }),
         // 4. Determine visible workload user IDs
         getVisibleWorkloadUserIds(ctx),
+        // 5. Company-wide active project tasks & general tasks (for CEO dashboard KPI)
+        isCeoOrExec
+          ? prisma.task.count({
+              where: {
+                companyId,
+                phaseId: { not: null },
+                state: { not: 'Completed' },
+              },
+            })
+          : Promise.resolve(0),
+        isCeoOrExec
+          ? prisma.task.count({
+              where: {
+                companyId,
+                phaseId: null,
+                state: { not: 'Completed' },
+              },
+            })
+          : Promise.resolve(0),
       ]);
 
       // Derive issues, risks, and tasks from the consolidated projects tree without redundant database round-trips
@@ -517,6 +541,11 @@ router.get('/', async (req: AuthRequest, res: Response) => {
           onTrackCount,
           atRiskCount,
           offTrackCount,
+          activeTasks: {
+            total: projectActiveTasksCount + generalActiveTasksCount,
+            projectTasks: projectActiveTasksCount,
+            generalTasks: generalActiveTasksCount,
+          },
         },
         dashboardScope: {
           roleRank: ctx.roleRank,
