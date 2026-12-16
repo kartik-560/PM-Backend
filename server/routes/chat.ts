@@ -169,9 +169,22 @@ export async function upsertDeliveryWatermark(params: {
   return now;
 }
 
+const undeliveredSyncInFlight = new Set<string>();
+const lastUndeliveredSyncAt = new Map<string, number>();
+const UNDELIVERED_SYNC_COOLDOWN_MS = 15_000;
+
 export async function markAllUndeliveredForUser(userId: string, companyId?: number | null) {
+  if (!companyId) return;
+  const nowMs = Date.now();
+  const lastRun = lastUndeliveredSyncAt.get(userId) || 0;
+  if (undeliveredSyncInFlight.has(userId) || nowMs - lastRun < UNDELIVERED_SYNC_COOLDOWN_MS) {
+    return;
+  }
+
+  undeliveredSyncInFlight.add(userId);
+  lastUndeliveredSyncAt.set(userId, nowMs);
+
   try {
-    if (!companyId) return;
     const ctx = await getUserHierarchyContext(userId);
     const projects = await prisma.project.findMany({
       where: ctx.isExecutive
@@ -191,26 +204,45 @@ export async function markAllUndeliveredForUser(userId: string, companyId?: numb
     });
     if (conversations.length === 0) return;
 
-    const existingStates = await prisma.chatReadState.findMany({
-      where: { userId, projectId: { in: projectIds } },
-    });
-    const stateMap = new Map(existingStates.map((rs) => [rs.conversationId || rs.projectId, rs]));
-    const now = new Date();
-
-    for (const conv of conversations) {
-      const rs = stateMap.get(conv.id) || stateMap.get(conv.projectId);
-      const effectiveDelivered = rs?.lastDeliveredAt ?? (rs?.lastReadAt && rs.lastReadAt.getTime() > 0 ? rs.lastReadAt : new Date(0));
-      const hasUndelivered = await prisma.chatMessage.findFirst({
+    const convIds = conversations.map((c) => c.id);
+    const [existingStates, latestByConv] = await Promise.all([
+      prisma.chatReadState.findMany({
+        where: { userId, projectId: { in: projectIds } },
+      }),
+      prisma.chatMessage.groupBy({
+        by: ['conversationId'],
         where: {
-          conversationId: conv.id,
+          conversationId: { in: convIds },
           authorId: { not: userId },
-          sentAt: { gt: effectiveDelivered },
           NOT: { deletedForUserIds: { has: userId } },
         },
-        select: { id: true },
-      });
+        _max: { sentAt: true },
+      }),
+    ]);
 
-      if (hasUndelivered) {
+    const stateMap = new Map(existingStates.map((rs) => [rs.conversationId || rs.projectId, rs]));
+    const latestMap = new Map<string, Date>();
+    for (const row of latestByConv) {
+      if (row.conversationId && row._max.sentAt) {
+        latestMap.set(row.conversationId, row._max.sentAt);
+      }
+    }
+
+    const now = new Date();
+    const convsToUpdate = conversations.filter((conv) => {
+      const latestSentAt = latestMap.get(conv.id);
+      if (!latestSentAt) return false;
+      const rs = stateMap.get(conv.id) || stateMap.get(conv.projectId);
+      const effectiveDelivered =
+        rs?.lastDeliveredAt ??
+        (rs?.lastReadAt && rs.lastReadAt.getTime() > 0 ? rs.lastReadAt : new Date(0));
+      return latestSentAt > effectiveDelivered;
+    });
+
+    if (convsToUpdate.length === 0) return;
+
+    await Promise.all(
+      convsToUpdate.map(async (conv) => {
         await upsertDeliveryWatermark({
           projectId: conv.projectId,
           conversationId: conv.id,
@@ -222,10 +254,12 @@ export async function markAllUndeliveredForUser(userId: string, companyId?: numb
           userId,
           deliveredAt: now,
         });
-      }
-    }
+      })
+    );
   } catch (err) {
     console.error('[Chat] Failed to mark undelivered messages on connect:', err);
+  } finally {
+    undeliveredSyncInFlight.delete(userId);
   }
 }
 

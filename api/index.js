@@ -28,7 +28,7 @@ var init_prisma = __esm({
     prisma = global.prisma || new PrismaClient({
       log: process.env.NODE_ENV === "development" ? ["warn", "error"] : ["error"]
     });
-    if (process.env.NODE_ENV !== "production") {
+    if (!global.prisma) {
       global.prisma = prisma;
     }
   }
@@ -1796,9 +1796,19 @@ async function upsertDeliveryWatermark(params) {
   });
   return now;
 }
+var undeliveredSyncInFlight = /* @__PURE__ */ new Set();
+var lastUndeliveredSyncAt = /* @__PURE__ */ new Map();
+var UNDELIVERED_SYNC_COOLDOWN_MS = 15e3;
 async function markAllUndeliveredForUser(userId, companyId) {
+  if (!companyId) return;
+  const nowMs = Date.now();
+  const lastRun = lastUndeliveredSyncAt.get(userId) || 0;
+  if (undeliveredSyncInFlight.has(userId) || nowMs - lastRun < UNDELIVERED_SYNC_COOLDOWN_MS) {
+    return;
+  }
+  undeliveredSyncInFlight.add(userId);
+  lastUndeliveredSyncAt.set(userId, nowMs);
   try {
-    if (!companyId) return;
     const ctx = await getUserHierarchyContext(userId);
     const projects = await prisma.project.findMany({
       where: ctx.isExecutive ? { companyId } : { companyId, id: { in: ctx.authorizedProjectIds } },
@@ -1814,24 +1824,39 @@ async function markAllUndeliveredForUser(userId, companyId) {
       select: { id: true, projectId: true, type: true, user1Id: true, user2Id: true }
     });
     if (conversations.length === 0) return;
-    const existingStates = await prisma.chatReadState.findMany({
-      where: { userId, projectId: { in: projectIds } }
-    });
-    const stateMap = new Map(existingStates.map((rs) => [rs.conversationId || rs.projectId, rs]));
-    const now = /* @__PURE__ */ new Date();
-    for (const conv of conversations) {
-      const rs = stateMap.get(conv.id) || stateMap.get(conv.projectId);
-      const effectiveDelivered = rs?.lastDeliveredAt ?? (rs?.lastReadAt && rs.lastReadAt.getTime() > 0 ? rs.lastReadAt : /* @__PURE__ */ new Date(0));
-      const hasUndelivered = await prisma.chatMessage.findFirst({
+    const convIds = conversations.map((c) => c.id);
+    const [existingStates, latestByConv] = await Promise.all([
+      prisma.chatReadState.findMany({
+        where: { userId, projectId: { in: projectIds } }
+      }),
+      prisma.chatMessage.groupBy({
+        by: ["conversationId"],
         where: {
-          conversationId: conv.id,
+          conversationId: { in: convIds },
           authorId: { not: userId },
-          sentAt: { gt: effectiveDelivered },
           NOT: { deletedForUserIds: { has: userId } }
         },
-        select: { id: true }
-      });
-      if (hasUndelivered) {
+        _max: { sentAt: true }
+      })
+    ]);
+    const stateMap = new Map(existingStates.map((rs) => [rs.conversationId || rs.projectId, rs]));
+    const latestMap = /* @__PURE__ */ new Map();
+    for (const row of latestByConv) {
+      if (row.conversationId && row._max.sentAt) {
+        latestMap.set(row.conversationId, row._max.sentAt);
+      }
+    }
+    const now = /* @__PURE__ */ new Date();
+    const convsToUpdate = conversations.filter((conv) => {
+      const latestSentAt = latestMap.get(conv.id);
+      if (!latestSentAt) return false;
+      const rs = stateMap.get(conv.id) || stateMap.get(conv.projectId);
+      const effectiveDelivered = rs?.lastDeliveredAt ?? (rs?.lastReadAt && rs.lastReadAt.getTime() > 0 ? rs.lastReadAt : /* @__PURE__ */ new Date(0));
+      return latestSentAt > effectiveDelivered;
+    });
+    if (convsToUpdate.length === 0) return;
+    await Promise.all(
+      convsToUpdate.map(async (conv) => {
         await upsertDeliveryWatermark({
           projectId: conv.projectId,
           conversationId: conv.id,
@@ -1843,10 +1868,12 @@ async function markAllUndeliveredForUser(userId, companyId) {
           userId,
           deliveredAt: now
         });
-      }
-    }
+      })
+    );
   } catch (err) {
     console.error("[Chat] Failed to mark undelivered messages on connect:", err);
+  } finally {
+    undeliveredSyncInFlight.delete(userId);
   }
 }
 async function getOrCreateGroupConversation(projectId) {
@@ -3318,9 +3345,10 @@ function emitToProject(projectId, event, data) {
 import rateLimit from "express-rate-limit";
 var globalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1e3,
-  max: 300,
+  max: 1500,
   standardHeaders: true,
   legacyHeaders: false,
+  skip: (req) => req.path === "/health" || req.originalUrl === "/api/health",
   message: { error: "Too many requests. Please try again later." }
 });
 var authLoginLimiter = rateLimit({
