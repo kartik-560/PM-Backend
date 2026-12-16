@@ -35,6 +35,7 @@ model Company {
   documents         Document[]
   allocations       Allocation[]
   pushSubscriptions PushSubscription[]
+  issueActivityLogs IssueActivityLog[]
 
   @@index([status])
 }
@@ -95,6 +96,7 @@ model User {
   updatedPermissions        Permission[]        @relation("UpdatedPermissions")
   experienceLetter          ExperienceLetter?
   pushSubscriptions         PushSubscription[]
+  issueActivityLogs         IssueActivityLog[]  @relation("IssueActivityActor")
 
   @@unique([companyId, phone])
   @@unique([companyId, employeeId])
@@ -380,8 +382,9 @@ model Issue {
   project           Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
   subProject        SubProject?       @relation(fields: [subProjectId], references: [id], onDelete: SetNull)
   raiser            User              @relation("IssueRaiser", fields: [raisedBy], references: [id])
-  task              Task?             @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  task              Task?              @relation(fields: [taskId], references: [id], onDelete: SetNull)
   attachments       IssueAttachment[]
+  activityLogs      IssueActivityLog[]
 
   @@index([companyId])
   @@index([companyId, state])
@@ -407,6 +410,24 @@ model IssueAttachment {
   issue     Issue    @relation(fields: [issueId], references: [id], onDelete: Cascade)
 
   @@index([issueId])
+}
+
+model IssueActivityLog {
+  id        String   @id @default(cuid())
+  companyId Int
+  issueId   String
+  actorId   String
+  action    String
+  fromValue String?
+  toValue   String?
+  summary   String
+  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  issue   Issue   @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  actor   User    @relation("IssueActivityActor", fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, issueId, createdAt])
 }
 
 model Allocation {

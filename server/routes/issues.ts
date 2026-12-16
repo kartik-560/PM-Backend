@@ -76,6 +76,32 @@ function safeIssueErrorMessage(error: any, fallback: string): string {
   return process.env.NODE_ENV === 'production' ? fallback : error?.message || fallback;
 }
 
+async function logIssueActivity(params: {
+  companyId: number;
+  issueId: string;
+  actorId: string;
+  action: string;
+  fromValue?: string | null;
+  toValue?: string | null;
+  summary: string;
+}): Promise<void> {
+  try {
+    await prisma.issueActivityLog.create({
+      data: {
+        companyId: params.companyId,
+        issueId: params.issueId,
+        actorId: params.actorId,
+        action: params.action,
+        fromValue: params.fromValue ?? null,
+        toValue: params.toValue ?? null,
+        summary: params.summary,
+      },
+    });
+  } catch (err) {
+    console.error('[Issues] Failed to write IssueActivityLog:', err);
+  }
+}
+
 // Configure multer memory storage for evidence attachments
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -485,17 +511,26 @@ router.post('/', requireAuth, fileUploadLimiter, upload.array('evidence', MAX_EV
       }
     }
 
-    // Process and validate evidence files if present
+    // Process and validate evidence files if present (strict max 5 images)
     const files = (req.files as Express.Multer.File[]) || [];
+    if (files.length > MAX_EVIDENCE_ATTACHMENTS) {
+      return res.status(400).json({ error: 'Maximum 5 proof images are allowed per issue.' });
+    }
+
     const validatedFilesData: Array<{
       file: Express.Multer.File;
       validation: ReturnType<typeof validateEvidenceFile>;
     }> = [];
 
     for (const file of files) {
+      if (!file.mimetype || !file.mimetype.startsWith('image/')) {
+        return res.status(400).json({ error: 'Only image files are allowed for proof uploads.' });
+      }
       const fileValidation = validateEvidenceFile(file);
-      if (!fileValidation.valid) {
-        return res.status(400).json({ error: fileValidation.error || 'Invalid file attachment' });
+      if (!fileValidation.valid || fileValidation.fileType !== 'IMAGE') {
+        return res.status(400).json({
+          error: fileValidation.error || 'Only image files (PNG, JPG, JPEG, WEBP) are allowed for proof uploads.',
+        });
       }
       validatedFilesData.push({ file, validation: fileValidation });
     }
@@ -566,6 +601,37 @@ router.post('/', requireAuth, fileUploadLimiter, upload.array('evidence', MAX_EV
         },
       },
     });
+
+    await logIssueActivity({
+      companyId,
+      issueId: issue.id,
+      actorId: user.id,
+      action: 'CREATED',
+      summary: `Raised issue "${issue.title}"`,
+    });
+
+    if (issue.assignee) {
+      await logIssueActivity({
+        companyId,
+        issueId: issue.id,
+        actorId: user.id,
+        action: 'ASSIGNEE_CHANGED',
+        fromValue: 'Unassigned',
+        toValue: issue.assignee.name,
+        summary: `Assigned to ${issue.assignee.name}`,
+      });
+    }
+
+    if (attachmentsToCreate.length > 0) {
+      await logIssueActivity({
+        companyId,
+        issueId: issue.id,
+        actorId: user.id,
+        action: 'ATTACHMENT_ADDED',
+        toValue: `${attachmentsToCreate.length} image${attachmentsToCreate.length === 1 ? '' : 's'}`,
+        summary: `Uploaded ${attachmentsToCreate.length} proof image${attachmentsToCreate.length === 1 ? '' : 's'}`,
+      });
+    }
 
     if (issue.assigneeId && issue.assigneeId !== user.id) {
       const subLabel = issue.subProject?.name ? ` [${issue.subProject.name}]` : '';
@@ -653,6 +719,12 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
             createdAt: true,
           },
         },
+        activityLogs: {
+          orderBy: { createdAt: 'desc' },
+          include: {
+            actor: { select: { id: true, name: true, email: true, avatarUrl: true } },
+          },
+        },
       },
     });
 
@@ -668,8 +740,9 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
       });
       const isRaiser = issue.raisedBy === user.id;
       const isIssueOwner = issue.ownerId === user.id;
+      const isAssignee = issue.assigneeId === user.id;
 
-      if (!isOwner && !isMember && !isRaiser && !isIssueOwner) {
+      if (!isOwner && !isMember && !isRaiser && !isIssueOwner && !isAssignee) {
         return res.status(403).json({ error: 'Forbidden: You do not have access to view this issue.' });
       }
     }
@@ -743,7 +816,10 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     const user = req.user!;
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId! },
-      include: { project: true },
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } },
+      },
     });
 
     if (!issue) {
@@ -780,8 +856,78 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
         owner: { select: { id: true, name: true } },
         assignee: { select: { id: true, name: true, email: true, avatarUrl: true } },
         raiser: { select: { id: true, name: true } },
+        attachments: {
+          select: {
+            id: true,
+            fileName: true,
+            fileSize: true,
+            mimeType: true,
+            fileType: true,
+            createdAt: true,
+          },
+        },
       },
     });
+
+    if (validation.data.state && validation.data.state !== issue.state) {
+      await logIssueActivity({
+        companyId: req.tenantId!,
+        issueId: updated.id,
+        actorId: user.id,
+        action: 'STATUS_CHANGED',
+        fromValue: issue.state,
+        toValue: updated.state,
+        summary: `Changed status from ${issue.state} to ${updated.state}`,
+      });
+    }
+
+    if (
+      validation.data.assigneeId !== undefined &&
+      validation.data.assigneeId !== issue.assigneeId
+    ) {
+      const fromName = issue.assignee?.name || 'Unassigned';
+      const toName = updated.assignee?.name || 'Unassigned';
+      await logIssueActivity({
+        companyId: req.tenantId!,
+        issueId: updated.id,
+        actorId: user.id,
+        action: 'ASSIGNEE_CHANGED',
+        fromValue: fromName,
+        toValue: toName,
+        summary:
+          toName === 'Unassigned'
+            ? `Unassigned from ${fromName}`
+            : `Reassigned from ${fromName} to ${toName}`,
+      });
+    }
+
+    if (validation.data.severity && validation.data.severity !== issue.severity) {
+      await logIssueActivity({
+        companyId: req.tenantId!,
+        issueId: updated.id,
+        actorId: user.id,
+        action: 'SEVERITY_CHANGED',
+        fromValue: issue.severity,
+        toValue: updated.severity,
+        summary: `Changed severity from ${issue.severity} to ${updated.severity}`,
+      });
+    }
+
+    const detailsChanged =
+      (validation.data.title !== undefined && validation.data.title !== issue.title) ||
+      (validation.data.detail !== undefined && validation.data.detail !== issue.detail) ||
+      (validation.data.stepsToReproduce !== undefined &&
+        (validation.data.stepsToReproduce ?? null) !== (issue.stepsToReproduce ?? null));
+
+    if (detailsChanged) {
+      await logIssueActivity({
+        companyId: req.tenantId!,
+        issueId: updated.id,
+        actorId: user.id,
+        action: 'UPDATED',
+        summary: 'Updated issue details',
+      });
+    }
 
     if (
       validation.data.assigneeId &&
@@ -878,6 +1024,16 @@ router.post('/:id/mark-resolved', requireAuth, async (req: AuthRequest, res: Res
       }
     }
 
+    await logIssueActivity({
+      companyId: req.tenantId!,
+      issueId: updated.id,
+      actorId: user.id,
+      action: 'STATUS_CHANGED',
+      fromValue: issue.state,
+      toValue: 'Pending Verification',
+      summary: 'Marked issue as Pending Verification',
+    });
+
     res.json({ message: 'Issue marked resolved and awaiting verification', issue: updated });
   } catch (error: any) {
     console.error('Failed to mark issue resolved:', error);
@@ -891,7 +1047,10 @@ router.post('/:id/verify-close', requireAuth, async (req: AuthRequest, res: Resp
     const user = req.user!;
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId! },
-      include: { project: true },
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } },
+      },
     });
 
     if (!issue) {
@@ -937,6 +1096,16 @@ router.post('/:id/verify-close', requireAuth, async (req: AuthRequest, res: Resp
       });
     }
 
+    await logIssueActivity({
+      companyId: req.tenantId!,
+      issueId: updated.id,
+      actorId: user.id,
+      action: 'STATUS_CHANGED',
+      fromValue: issue.state,
+      toValue: 'Closed',
+      summary: 'Verified and closed issue',
+    });
+
     res.json({ message: 'Issue verified and closed', issue: updated });
   } catch (error: any) {
     console.error('Failed to verify and close issue:', error);
@@ -950,7 +1119,10 @@ router.post('/:id/close', requireAuth, async (req: AuthRequest, res: Response) =
     const user = req.user!;
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId! },
-      include: { project: true },
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } },
+      },
     });
 
     if (!issue) {
@@ -968,6 +1140,16 @@ router.post('/:id/close', requireAuth, async (req: AuthRequest, res: Response) =
         state: 'Closed',
         closedAt: new Date(),
       },
+    });
+
+    await logIssueActivity({
+      companyId: req.tenantId!,
+      issueId: updated.id,
+      actorId: user.id,
+      action: 'STATUS_CHANGED',
+      fromValue: issue.state,
+      toValue: 'Closed',
+      summary: 'Marked issue as Closed',
     });
 
     res.json({ message: 'Issue closed', issue: updated });
@@ -989,7 +1171,10 @@ router.post('/:id/reopen', requireAuth, async (req: AuthRequest, res: Response) 
 
     const issue = await prisma.issue.findFirst({
       where: { id: req.params.id, companyId: req.tenantId! },
-      include: { project: true },
+      include: {
+        project: true,
+        assignee: { select: { id: true, name: true } },
+      },
     });
     if (!issue) {
       return res.status(404).json({ error: 'Issue not found' });
@@ -1057,6 +1242,31 @@ router.post('/:id/reopen', requireAuth, async (req: AuthRequest, res: Response) 
           note: note || null,
         });
       }
+    }
+
+    await logIssueActivity({
+      companyId: req.tenantId!,
+      issueId: updated.id,
+      actorId: user.id,
+      action: 'STATUS_CHANGED',
+      fromValue: issue.state,
+      toValue: 'Open',
+      summary: note ? `Reopened issue: ${note}` : 'Reopened issue',
+    });
+
+    if (targetAssigneeId !== issue.assigneeId) {
+      const prevAssignee = issue.assigneeId
+        ? await prisma.user.findUnique({ where: { id: issue.assigneeId }, select: { name: true } })
+        : null;
+      await logIssueActivity({
+        companyId: req.tenantId!,
+        issueId: updated.id,
+        actorId: user.id,
+        action: 'ASSIGNEE_CHANGED',
+        fromValue: prevAssignee?.name || 'Unassigned',
+        toValue: updated.assignee?.name || 'Unassigned',
+        summary: `Reassigned from ${prevAssignee?.name || 'Unassigned'} to ${updated.assignee?.name || 'Unassigned'}`,
+      });
     }
 
     res.json({ message: 'Issue reopened', issue: updated });
@@ -1161,6 +1371,15 @@ router.delete('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReq
       where: { id: attachmentId },
     });
 
+    await logIssueActivity({
+      companyId: req.tenantId!,
+      issueId,
+      actorId: user.id,
+      action: 'ATTACHMENT_REMOVED',
+      fromValue: attachment.fileName,
+      summary: `Removed proof image "${attachment.fileName}"`,
+    });
+
     res.json({
       success: true,
       message: `Attachment "${attachment.fileName}" deleted permanently from cloud storage.`,
@@ -1170,5 +1389,121 @@ router.delete('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReq
     res.status(500).json({ error: safeIssueErrorMessage(error, 'Failed to delete attachment') });
   }
 });
+
+// POST /api/issues/:id/attachments - Upload additional proof images to an existing issue (max 5 total)
+router.post(
+  '/:id/attachments',
+  requireAuth,
+  fileUploadLimiter,
+  upload.array('evidence', MAX_EVIDENCE_ATTACHMENTS),
+  async (req: AuthRequest, res: Response) => {
+    const uploadedS3Keys: string[] = [];
+    try {
+      const user = req.user!;
+      const companyId = req.tenantId!;
+      const issue = await prisma.issue.findFirst({
+        where: { id: req.params.id, companyId },
+        include: {
+          project: { select: { id: true, ownerId: true } },
+          _count: { select: { attachments: true } },
+        },
+      });
+
+      if (!issue) {
+        return res.status(404).json({ error: 'Issue not found' });
+      }
+
+      const ctx = await getUserHierarchyContext(user.id);
+      if (!canManageIssue(ctx, issue)) {
+        return res.status(403).json({
+          error: 'Forbidden: You do not have permission to upload attachments to this issue.',
+        });
+      }
+
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        return res.status(400).json({ error: 'No image files provided.' });
+      }
+
+      if (issue._count.attachments + files.length > MAX_EVIDENCE_ATTACHMENTS) {
+        return res.status(400).json({
+          error: 'Maximum 5 proof images are allowed per issue.',
+        });
+      }
+
+      const validatedFilesData: Array<{
+        file: Express.Multer.File;
+        validation: ReturnType<typeof validateEvidenceFile>;
+      }> = [];
+
+      for (const file of files) {
+        if (!file.mimetype || !file.mimetype.startsWith('image/')) {
+          return res.status(400).json({ error: 'Only image files are allowed for proof uploads.' });
+        }
+        const fileValidation = validateEvidenceFile(file);
+        if (!fileValidation.valid || fileValidation.fileType !== 'IMAGE') {
+          return res.status(400).json({
+            error:
+              fileValidation.error ||
+              'Only image files (PNG, JPG, JPEG, WEBP) are allowed for proof uploads.',
+          });
+        }
+        validatedFilesData.push({ file, validation: fileValidation });
+      }
+
+      const createdAttachments = [];
+      for (const item of validatedFilesData) {
+        const uploadResult = await storeEvidenceAttachment({
+          tenantId: companyId,
+          projectId: issue.projectId,
+          file: item.file,
+          validation: item.validation,
+        });
+        uploadedS3Keys.push(uploadResult.s3Key);
+
+        const created = await prisma.issueAttachment.create({
+          data: {
+            issueId: issue.id,
+            fileName: item.file.originalname,
+            fileSize: item.file.size,
+            mimeType: item.validation.mimeType,
+            fileType: item.validation.fileType,
+            s3Key: uploadResult.s3Key,
+            s3Bucket: uploadResult.s3Bucket,
+          },
+          select: {
+            id: true,
+            issueId: true,
+            fileName: true,
+            fileSize: true,
+            mimeType: true,
+            fileType: true,
+            createdAt: true,
+          },
+        });
+        createdAttachments.push(created);
+      }
+
+      await logIssueActivity({
+        companyId,
+        issueId: issue.id,
+        actorId: user.id,
+        action: 'ATTACHMENT_ADDED',
+        toValue: `${createdAttachments.length} image${createdAttachments.length === 1 ? '' : 's'}`,
+        summary: `Uploaded ${createdAttachments.length} proof image${createdAttachments.length === 1 ? '' : 's'}`,
+      });
+
+      return res.status(201).json({ attachments: createdAttachments });
+    } catch (error: any) {
+      if (uploadedS3Keys.length > 0) {
+        await cleanupEvidenceFiles(uploadedS3Keys).catch(() => {});
+      }
+      console.error('Failed to upload issue attachments:', error);
+      return res
+        .status(500)
+        .json({ error: safeIssueErrorMessage(error, 'Failed to upload proof images') });
+    }
+  }
+);
 
 export default router;

@@ -3,7 +3,7 @@ import path from 'path';
 import { uploadToS3, getFromS3, deleteFromS3 } from './s3Service.js';
 
 export const MAX_EVIDENCE_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
-export const MAX_EVIDENCE_ATTACHMENTS = 10;
+export const MAX_EVIDENCE_ATTACHMENTS = 5;
 
 export const ALLOWED_IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp']);
 export const ALLOWED_DOCUMENT_EXTENSIONS = new Set(['pdf', 'txt', 'doc', 'docx', 'xls', 'xlsx']);
