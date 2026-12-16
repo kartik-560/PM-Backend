@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import type { Server as HTTPServer } from 'http';
 import { prisma } from '../lib/prisma.js';
@@ -10,11 +11,60 @@ import {
 } from './routes/chat.js';
 import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sessionToken.js';
 import { isAllowedOrigin } from './utils/origins.js';
+import { buildTenantChannelName, deriveAgoraUid } from './utils/agoraCalls.js';
 
 let io: SocketIOServer | null = null;
 
 // Ephemeral in-memory map: socket.id -> Map<conversationId, { projectId }>
 const activeTypingBySocket = new Map<string, Map<string, { projectId: string }>>();
+
+interface CallParticipantInfo {
+  id: string;
+  name: string;
+  uid: number;
+}
+
+interface CallSession {
+  callId: string;
+  companyId: number;
+  conversationId: string;
+  projectId: string;
+  type: 'direct' | 'group';
+  channelName: string;
+  callerId: string;
+  callerName: string;
+  groupName?: string;
+  targetUserIds: string[];
+  joinedUserIds: Set<string>;
+  participantInfo: Map<string, CallParticipantInfo>;
+  timeoutHandle?: NodeJS.Timeout;
+  createdAt: number;
+}
+
+const activeCalls = new Map<string, CallSession>();
+const busyUsers = new Map<string, string>(); // userId -> callId
+
+function cleanupCallSession(callId: string) {
+  const session = activeCalls.get(callId);
+  if (!session) return;
+  if (session.timeoutHandle) {
+    clearTimeout(session.timeoutHandle);
+    session.timeoutHandle = undefined;
+  }
+  for (const uid of session.joinedUserIds) {
+    if (busyUsers.get(uid) === callId) {
+      busyUsers.delete(uid);
+    }
+  }
+  if (busyUsers.get(session.callerId) === callId) {
+    busyUsers.delete(session.callerId);
+  }
+  activeCalls.delete(callId);
+}
+
+function getAllInvolvedUserIds(session: CallSession): string[] {
+  return Array.from(new Set([session.callerId, ...session.targetUserIds, ...session.joinedUserIds]));
+}
 
 export function isUserOnline(userId: string): boolean {
   if (!io || !userId) return false;
@@ -297,6 +347,315 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
       }
     });
 
+    // ── Voice Call Signaling (In-Memory Ephemeral State) ───────────────────
+    const handleUserLeaveOrEndCall = (userId: string, callId: string, reason: 'ended' | 'disconnected' = 'ended') => {
+      const session = activeCalls.get(callId);
+      if (!session) return;
+
+      session.joinedUserIds.delete(userId);
+      session.participantInfo.delete(userId);
+      if (busyUsers.get(userId) === callId) {
+        busyUsers.delete(userId);
+      }
+
+      const shouldTerminate =
+        session.type === 'direct' ||
+        session.joinedUserIds.size <= 1;
+
+      if (shouldTerminate) {
+        const involved = getAllInvolvedUserIds(session);
+        cleanupCallSession(callId);
+        for (const uid of involved) {
+          emitToUser(uid, 'call:ended', {
+            callId,
+            conversationId: session.conversationId,
+            reason,
+            endedBy: userId,
+          });
+        }
+      } else {
+        const remainingParticipants = Array.from(session.participantInfo.values());
+        for (const uid of session.joinedUserIds) {
+          emitToUser(uid, 'call:participant:left', {
+            callId,
+            conversationId: session.conversationId,
+            userId,
+            participants: remainingParticipants,
+          });
+        }
+      }
+    };
+
+    socket.on(
+      'call:initiate',
+      async (
+        payload: { conversationId?: string; type?: 'direct' | 'group' },
+        callback?: (res: any) => void
+      ) => {
+        try {
+          if (!authenticatedUser?.id || !authenticatedUser.companyId || !payload?.conversationId) {
+            callback?.({ error: 'Invalid call request' });
+            return;
+          }
+
+          if (busyUsers.has(authenticatedUser.id)) {
+            callback?.({ error: 'You are already in an active call.' });
+            return;
+          }
+
+          const resolved = await resolveAuthorizedConversation(payload.conversationId);
+          if (!resolved) {
+            callback?.({ error: 'Conversation not found or access denied.' });
+            return;
+          }
+
+          const { conv, otherParticipantIds } = resolved;
+          const callType: 'direct' | 'group' = conv.type === 'DIRECT' ? 'direct' : 'group';
+
+          if (callType === 'direct') {
+            const targetId = otherParticipantIds[0];
+            if (!targetId) {
+              callback?.({ error: 'Recipient not found.' });
+              return;
+            }
+            if (busyUsers.has(targetId)) {
+              socket.emit('call:busy', { conversationId: conv.id, targetUserId: targetId });
+              callback?.({ error: 'User is busy on another call.', busy: true });
+              return;
+            }
+            if (!isUserOnline(targetId)) {
+              socket.emit('call:unavailable', {
+                conversationId: conv.id,
+                message: 'User is currently offline.',
+              });
+              callback?.({ error: 'User is currently offline.', offline: true });
+              return;
+            }
+          } else if (otherParticipantIds.length === 0) {
+            socket.emit('call:unavailable', {
+              conversationId: conv.id,
+              message: 'No other members available in this group.',
+            });
+            callback?.({ error: 'No other members available in this group.' });
+            return;
+          }
+
+          let groupName: string | undefined;
+          if (callType === 'group') {
+            const proj = await prisma.project.findUnique({
+              where: { id: conv.projectId },
+              select: { name: true },
+            });
+            groupName = proj?.name || 'Group Discussion';
+          }
+
+          const callId = crypto.randomUUID();
+          const channelName = buildTenantChannelName(authenticatedUser.companyId, conv.id);
+          const callerInfo: CallParticipantInfo = {
+            id: authenticatedUser.id,
+            name: authenticatedUser.name || 'Team Member',
+            uid: deriveAgoraUid(authenticatedUser.id),
+          };
+
+          const session: CallSession = {
+            callId,
+            companyId: authenticatedUser.companyId,
+            conversationId: conv.id,
+            projectId: conv.projectId,
+            type: callType,
+            channelName,
+            callerId: authenticatedUser.id,
+            callerName: callerInfo.name,
+            groupName,
+            targetUserIds: otherParticipantIds,
+            joinedUserIds: new Set([authenticatedUser.id]),
+            participantInfo: new Map([[authenticatedUser.id, callerInfo]]),
+            createdAt: Date.now(),
+          };
+
+          // Auto-timeout unanswered calls after 35 seconds to prevent zombie ringing
+          session.timeoutHandle = setTimeout(() => {
+            const live = activeCalls.get(callId);
+            if (!live) return;
+            if (live.joinedUserIds.size <= 1) {
+              const involved = getAllInvolvedUserIds(live);
+              cleanupCallSession(callId);
+              for (const uid of involved) {
+                emitToUser(uid, 'call:missed', {
+                  callId,
+                  conversationId: live.conversationId,
+                });
+              }
+            }
+          }, 35_000);
+
+          activeCalls.set(callId, session);
+          busyUsers.set(authenticatedUser.id, callId);
+
+          const participants = Array.from(session.participantInfo.values());
+          socket.emit('call:started', {
+            callId,
+            conversationId: conv.id,
+            projectId: conv.projectId,
+            type: callType,
+            channelName,
+            groupName,
+            participants,
+          });
+          callback?.({
+            ok: true,
+            callId,
+            channelName,
+            type: callType,
+            groupName,
+            participants,
+          });
+
+          for (const targetId of otherParticipantIds) {
+            emitToUser(targetId, 'call:incoming', {
+              callId,
+              conversationId: conv.id,
+              projectId: conv.projectId,
+              type: callType,
+              channelName,
+              caller: { id: callerInfo.id, name: callerInfo.name },
+              groupName,
+            });
+          }
+        } catch (err) {
+          console.error('[Socket] call:initiate error:', err);
+          callback?.({ error: 'Failed to initiate call' });
+        }
+      }
+    );
+
+    socket.on('call:accept', async (payload: { callId?: string }, callback?: (res: any) => void) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !authenticatedUser.companyId || !callId) {
+          callback?.({ error: 'Invalid call accept payload' });
+          return;
+        }
+
+        const session = activeCalls.get(callId);
+        if (!session || session.companyId !== authenticatedUser.companyId) {
+          callback?.({ error: 'Call has ended or is no longer available.' });
+          return;
+        }
+
+        if (!session.targetUserIds.includes(authenticatedUser.id)) {
+          callback?.({ error: 'You are not invited to this call.' });
+          return;
+        }
+
+        if (session.timeoutHandle) {
+          clearTimeout(session.timeoutHandle);
+          session.timeoutHandle = undefined;
+        }
+
+        const accepterInfo: CallParticipantInfo = {
+          id: authenticatedUser.id,
+          name: authenticatedUser.name || 'Team Member',
+          uid: deriveAgoraUid(authenticatedUser.id),
+        };
+        session.joinedUserIds.add(authenticatedUser.id);
+        session.participantInfo.set(authenticatedUser.id, accepterInfo);
+        busyUsers.set(authenticatedUser.id, callId);
+
+        const participants = Array.from(session.participantInfo.values());
+
+        // Stop ringing on accepter's other open tabs
+        emitToUser(authenticatedUser.id, 'call:handled', {
+          callId,
+          action: 'accepted',
+        });
+
+        // Notify caller and all joined participants
+        for (const uid of session.joinedUserIds) {
+          emitToUser(uid, 'call:accepted', {
+            callId,
+            conversationId: session.conversationId,
+            acceptedBy: accepterInfo,
+            participants,
+          });
+        }
+
+        callback?.({
+          ok: true,
+          callId,
+          conversationId: session.conversationId,
+          projectId: session.projectId,
+          type: session.type,
+          channelName: session.channelName,
+          groupName: session.groupName,
+          participants,
+        });
+      } catch (err) {
+        console.error('[Socket] call:accept error:', err);
+        callback?.({ error: 'Failed to accept call' });
+      }
+    });
+
+    socket.on('call:reject', (payload: { callId?: string }) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !callId) return;
+        const session = activeCalls.get(callId);
+        if (!session || session.companyId !== authenticatedUser.companyId) return;
+
+        emitToUser(authenticatedUser.id, 'call:handled', {
+          callId,
+          action: 'rejected',
+        });
+
+        if (session.type === 'direct' && session.joinedUserIds.size <= 1) {
+          cleanupCallSession(callId);
+          emitToUser(session.callerId, 'call:rejected', {
+            callId,
+            conversationId: session.conversationId,
+            rejectedBy: {
+              id: authenticatedUser.id,
+              name: authenticatedUser.name || 'Team Member',
+            },
+          });
+        }
+      } catch (err) {
+        console.error('[Socket] call:reject error:', err);
+      }
+    });
+
+    socket.on('call:cancel', (payload: { callId?: string }) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !callId) return;
+        const session = activeCalls.get(callId);
+        if (!session || session.callerId !== authenticatedUser.id) return;
+
+        const involved = getAllInvolvedUserIds(session);
+        cleanupCallSession(callId);
+        for (const uid of involved) {
+          emitToUser(uid, 'call:ended', {
+            callId,
+            conversationId: session.conversationId,
+            reason: 'cancelled',
+            endedBy: authenticatedUser.id,
+          });
+        }
+      } catch (err) {
+        console.error('[Socket] call:cancel error:', err);
+      }
+    });
+
+    socket.on('call:end', (payload: { callId?: string }) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !callId) return;
+        handleUserLeaveOrEndCall(authenticatedUser.id, callId, 'ended');
+      } catch (err) {
+        console.error('[Socket] call:end error:', err);
+      }
+    });
+
     socket.on('disconnect', () => {
       const tracked = activeTypingBySocket.get(socket.id);
       if (tracked && tracked.size > 0) {
@@ -305,6 +664,17 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         }
       }
       activeTypingBySocket.delete(socket.id);
+
+      if (authenticatedUserId) {
+        const userRoom = io?.sockets.adapter.rooms.get(`user:${authenticatedUserId}`);
+        const remaining = userRoom ? userRoom.size : 0;
+        if (remaining === 0) {
+          const activeCallId = busyUsers.get(authenticatedUserId);
+          if (activeCallId) {
+            handleUserLeaveOrEndCall(authenticatedUserId, activeCallId, 'disconnected');
+          }
+        }
+      }
     });
   });
 

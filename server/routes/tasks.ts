@@ -543,7 +543,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     const dedupedIds = Array.from(new Set(rawIds.filter(Boolean)));
 
     const isPrivate = Boolean(validation.data.isPrivate);
-    let targetAssigneeIds: (string | null)[];
+    let targetAssigneeIds: string[];
     if (isPrivate) {
       targetAssigneeIds = [ctx.userId];
     } else if (!canAssignOthers) {
@@ -552,7 +552,10 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       }
       targetAssigneeIds = [ctx.userId];
     } else {
-      targetAssigneeIds = dedupedIds.length > 0 ? dedupedIds : [null];
+      if (dedupedIds.length === 0) {
+        return res.status(400).json({ error: 'Please select at least one assignee for the task.' });
+      }
+      targetAssigneeIds = dedupedIds;
     }
 
     const frequency = normalizeTaskFrequency(validation.data.frequency);
