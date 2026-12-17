@@ -21,6 +21,37 @@ function safeErrorMessage(error: any, fallback: string): string {
   return process.env.NODE_ENV === 'production' ? fallback : error?.message || fallback;
 }
 
+function normalizeFolderName(raw: unknown): { value: string | null; error?: string } {
+  if (raw === null || raw === undefined) {
+    return { value: null };
+  }
+  const cleaned = String(raw).trim().replace(/\s+/g, ' ');
+  if (!cleaned) {
+    return { value: null };
+  }
+  if (/[/\\]/.test(cleaned)) {
+    return { value: null, error: 'Folder name cannot contain "/" or "\\".' };
+  }
+  if (cleaned.length > 60) {
+    return { value: null, error: 'Folder name must be 60 characters or fewer.' };
+  }
+  return { value: cleaned };
+}
+
+async function resolveCanonicalFolderName(
+  companyId: number,
+  projectId: string,
+  folderName: string
+): Promise<string> {
+  const groups = await prisma.document.groupBy({
+    by: ['folder'],
+    where: { companyId, projectId, folder: { not: null } },
+  });
+  const lower = folderName.toLowerCase();
+  const match = groups.find((g) => g.folder && g.folder.toLowerCase() === lower);
+  return match?.folder || folderName;
+}
+
 // Configure multer memory storage
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -89,6 +120,7 @@ router.get('/projects/:id/documents', requireAuth, async (req: AuthRequest, res:
       projectId: true,
       title: true,
       description: true,
+      folder: true,
       fileType: true,
       currentVersion: true,
       uploadedBy: true,
@@ -162,7 +194,7 @@ router.post(
       const { id: projectId } = req.params;
       const user = req.user!;
       const file = req.file;
-      const { title, description, comment } = req.body;
+      const { title, description, comment, folder: rawFolder } = req.body;
 
       const companyId = req.tenantId!;
       const access = await canAccessDocuments(user.id, companyId, projectId);
@@ -172,6 +204,14 @@ router.post(
       if (!access.allowed) {
         return res.status(403).json({ error: 'You are not a member of this project and cannot upload documents.' });
       }
+
+      const folderParsed = normalizeFolderName(rawFolder);
+      if (folderParsed.error) {
+        return res.status(400).json({ error: folderParsed.error });
+      }
+      const canonicalFolder = folderParsed.value
+        ? await resolveCanonicalFolderName(companyId, projectId, folderParsed.value)
+        : null;
 
       if (!file) {
         return res.status(400).json({ error: 'A file must be provided for upload.' });
@@ -205,6 +245,7 @@ router.post(
           projectId,
           title: docTitle,
           description: description?.trim() || null,
+          folder: canonicalFolder,
           fileType: validation.extension,
           currentVersion: 1,
           uploadedBy: user.id,
@@ -235,6 +276,191 @@ router.post(
     } catch (error: any) {
       console.error('Failed to upload document:', error);
       res.status(500).json({ error: safeErrorMessage(error, 'Failed to upload document') });
+    }
+  }
+);
+
+// GET /api/projects/:projectId/document-folders — List distinct folders with document counts
+router.get('/projects/:projectId/document-folders', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { projectId } = req.params;
+    const user = req.user!;
+    const companyId = req.tenantId!;
+
+    const access = await canAccessDocuments(user.id, companyId, projectId);
+    if (!access.exists) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+    if (!access.allowed) {
+      return res.status(403).json({ error: 'You are not a member of this project and cannot access its documents.' });
+    }
+
+    const groups = await prisma.document.groupBy({
+      by: ['folder'],
+      where: { companyId, projectId, folder: { not: null } },
+      _count: { id: true },
+    });
+
+    const folders = groups
+      .filter((g): g is typeof g & { folder: string } => Boolean(g.folder))
+      .map((g) => ({
+        name: g.folder,
+        count: g._count.id,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+    res.json({ folders });
+  } catch (error) {
+    console.error('Failed to get document folders:', error);
+    res.status(500).json({ error: 'Failed to retrieve document folders' });
+  }
+});
+
+// PATCH /api/projects/:projectId/documents/:documentId/folder — Move document to a folder (or null)
+router.patch(
+  '/projects/:projectId/documents/:documentId/folder',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { projectId, documentId } = req.params;
+      const user = req.user!;
+      const companyId = req.tenantId!;
+
+      const access = await canAccessDocuments(user.id, companyId, projectId);
+      if (!access.exists) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      if (!access.allowed) {
+        return res.status(403).json({ error: 'You are not a member of this project and cannot modify its documents.' });
+      }
+
+      const parsed = normalizeFolderName(req.body?.folder);
+      if (parsed.error) {
+        return res.status(400).json({ error: parsed.error });
+      }
+
+      const doc = await prisma.document.findFirst({
+        where: { id: documentId, companyId, projectId },
+        select: { id: true },
+      });
+      if (!doc) {
+        return res.status(404).json({ error: 'Document not found in this project.' });
+      }
+
+      const canonicalFolder = parsed.value
+        ? await resolveCanonicalFolderName(companyId, projectId, parsed.value)
+        : null;
+
+      const updated = await prisma.document.update({
+        where: { id: documentId },
+        data: { folder: canonicalFolder },
+        select: { id: true, projectId: true, folder: true, updatedAt: true },
+      });
+
+      res.json({ document: updated });
+    } catch (error) {
+      console.error('Failed to move document folder:', error);
+      res.status(500).json({ error: 'Failed to move document to folder' });
+    }
+  }
+);
+
+// PATCH /api/projects/:projectId/document-folders/rename — Rename a folder across all its documents
+router.patch(
+  '/projects/:projectId/document-folders/rename',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { projectId } = req.params;
+      const user = req.user!;
+      const companyId = req.tenantId!;
+
+      const access = await canAccessDocuments(user.id, companyId, projectId);
+      if (!access.exists) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      if (!access.allowed) {
+        return res.status(403).json({ error: 'You are not a member of this project and cannot rename folders.' });
+      }
+
+      const fromName = typeof req.body?.fromName === 'string' ? req.body.fromName.trim() : '';
+      if (!fromName) {
+        return res.status(400).json({ error: 'Original folder name is required.' });
+      }
+
+      const toParsed = normalizeFolderName(req.body?.toName);
+      if (toParsed.error || !toParsed.value) {
+        return res.status(400).json({ error: toParsed.error || 'New folder name cannot be empty.' });
+      }
+
+      const existingGroups = await prisma.document.groupBy({
+        by: ['folder'],
+        where: { companyId, projectId, folder: { not: null } },
+      });
+
+      const conflict = existingGroups.find(
+        (g) =>
+          g.folder &&
+          g.folder.toLowerCase() === toParsed.value!.toLowerCase() &&
+          g.folder.toLowerCase() !== fromName.toLowerCase()
+      );
+      if (conflict?.folder) {
+        return res.status(409).json({ error: `A folder named "${conflict.folder}" already exists.` });
+      }
+
+      const result = await prisma.document.updateMany({
+        where: { companyId, projectId, folder: fromName },
+        data: { folder: toParsed.value },
+      });
+
+      res.json({
+        fromName,
+        toName: toParsed.value,
+        updatedCount: result.count,
+      });
+    } catch (error) {
+      console.error('Failed to rename document folder:', error);
+      res.status(500).json({ error: 'Failed to rename document folder' });
+    }
+  }
+);
+
+// DELETE /api/projects/:projectId/document-folders — Unassign folder (moves docs to General / Uncategorized)
+router.delete(
+  '/projects/:projectId/document-folders',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { projectId } = req.params;
+      const user = req.user!;
+      const companyId = req.tenantId!;
+
+      const access = await canAccessDocuments(user.id, companyId, projectId);
+      if (!access.exists) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      if (!access.allowed) {
+        return res.status(403).json({ error: 'You are not a member of this project and cannot delete folders.' });
+      }
+
+      const rawName = req.body?.name ?? req.query?.name;
+      const name = typeof rawName === 'string' ? rawName.trim() : '';
+      if (!name) {
+        return res.status(400).json({ error: 'Folder name is required.' });
+      }
+
+      const result = await prisma.document.updateMany({
+        where: { companyId, projectId, folder: name },
+        data: { folder: null },
+      });
+
+      res.json({
+        name,
+        movedToUncategorizedCount: result.count,
+      });
+    } catch (error) {
+      console.error('Failed to delete document folder:', error);
+      res.status(500).json({ error: 'Failed to delete document folder' });
     }
   }
 );

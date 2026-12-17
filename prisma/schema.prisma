@@ -595,6 +595,7 @@ model Document {
   projectId      String
   title          String
   description    String?
+  folder         String?
   fileType       String
   currentVersion Int               @default(1)
   uploadedBy     String
@@ -607,6 +608,7 @@ model Document {
 
   @@index([companyId])
   @@index([projectId])
+  @@index([projectId, folder])
   @@index([uploadedBy])
 }
 
