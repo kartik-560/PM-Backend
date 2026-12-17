@@ -64,7 +64,7 @@ export function getAuthorizedCallSession(
   companyId: number
 ): CallSession | null {
   const session = activeCalls.get(callId);
-  if (!session || session.companyId !== companyId) return null;
+  if (!session || Number(session.companyId) !== Number(companyId)) return null;
   if (!session.participants.has(userId) && !session.invitedUsers.has(userId)) {
     return null;
   }
