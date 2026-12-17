@@ -74,6 +74,25 @@ export async function enrichProject(project: any) {
     .filter((m: any) => !m.actualDate && new Date(m.forecastDate) >= now)
     .sort((a: any, b: any) => new Date(a.forecastDate).getTime() - new Date(b.forecastDate).getTime())[0];
 
+  const totalTasks = tasks.length;
+  const completedTasks = tasks.filter((t: any) => t.state === 'Completed').length;
+  const activeTasks = totalTasks - completedTasks;
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  const overdueTasks = tasks.filter(
+    (t: any) => t.state !== 'Completed' && t.plannedEnd && new Date(t.plannedEnd) < todayStart
+  ).length;
+  const riskFlaggedTasks = tasks.filter((t: any) => Boolean(t.hasRiskFlag) && t.state !== 'Completed').length;
+  const openIssues = (project.issues || []).filter((i: any) => i.state !== 'Closed').length;
+  const criticalIssues = (project.issues || []).filter(
+    (i: any) => (i.severity === 'Critical' || i.severity === 'Major') && i.state !== 'Closed'
+  ).length;
+  const openRisks = (project.risks || []).filter((r: any) => !r.closedAt).length;
+  const overdueMilestones = (project.milestones || []).filter(
+    (m: any) => !m.actualDate && m.forecastDate && new Date(m.forecastDate) < todayStart
+  ).length;
+  const pendingApprovals = Array.isArray(project.approvalRequests) ? project.approvalRequests.length : 0;
+
   return {
     ...project,
     metrics: {
@@ -83,9 +102,21 @@ export async function enrichProject(project: any) {
       isOverridden: !!project.statusOverride,
       hasCriticalIssueOpen,
       hasHighRiskOpen,
-      totalTasks: tasks.length,
-      completedTasks: tasks.filter((t: any) => t.state === 'Completed').length,
+      totalTasks,
+      completedTasks,
       nextMilestone: nextMilestone || null,
+      summary: {
+        total: totalTasks,
+        done: completedTasks,
+        active: activeTasks,
+        overdue: overdueTasks,
+        riskFlagged: riskFlaggedTasks,
+        openIssues,
+        criticalIssues,
+        openRisks,
+        overdueMilestones,
+        pendingApprovals,
+      },
     },
   };
 }
@@ -646,6 +677,10 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
           },
           orderBy: { createdAt: 'desc' },
           take: 20,
+        },
+        approvalRequests: {
+          where: { state: 'Pending' },
+          select: { id: true },
         },
       },
     });
