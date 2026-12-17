@@ -158,6 +158,30 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
       socket.join(`user:${authenticatedUserId}`);
       if (authenticatedUser?.companyId) {
         void markAllUndeliveredForUser(authenticatedUserId, authenticatedUser.companyId);
+
+        // Re-emit any still-ringing incoming call to this newly connected socket (cold-launch / reconnect sync)
+        for (const session of activeCalls.values()) {
+          if (
+            session.companyId === authenticatedUser.companyId &&
+            session.targetUserIds.includes(authenticatedUserId) &&
+            !session.joinedUserIds.has(authenticatedUserId)
+          ) {
+            const callerInfo = session.participantInfo.get(session.callerId) || {
+              id: session.callerId,
+              name: 'Caller',
+              uid: 0,
+            };
+            socket.emit('call:incoming', {
+              callId: session.callId,
+              conversationId: session.conversationId,
+              projectId: session.projectId,
+              type: session.type,
+              channelName: session.channelName,
+              caller: { id: callerInfo.id, name: callerInfo.name },
+              groupName: session.groupName,
+            });
+          }
+        }
       }
     }
 
@@ -528,6 +552,16 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
               groupName,
             });
 
+            const pushParams = new URLSearchParams({
+              incomingCallId: callId,
+              conversationId: conv.id,
+              callType,
+              callerName: callerInfo.name,
+            });
+            if (groupName) {
+              pushParams.set('groupName', groupName);
+            }
+
             void sendPushToUser({
               companyId: authenticatedUser.companyId,
               userId: targetId,
@@ -539,7 +573,7 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
                 callType === 'group'
                   ? `${callerInfo.name} started a voice call`
                   : 'Tap to answer voice call',
-              url: `/?incomingCallId=${callId}`,
+              url: `/dashboard?${pushParams.toString()}`,
               tag: `call-${callId}`,
               ttlSeconds: 50,
               urgency: 'high',
@@ -561,6 +595,44 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         }
       }
     );
+
+    socket.on('call:check', (payload: { callId?: string }, callback?: (res: any) => void) => {
+      try {
+        const callId = payload?.callId;
+        if (!authenticatedUser?.id || !authenticatedUser.companyId || !callId) {
+          return callback?.({ active: false });
+        }
+        const session = activeCalls.get(callId);
+        if (
+          !session ||
+          session.companyId !== authenticatedUser.companyId ||
+          !session.targetUserIds.includes(authenticatedUser.id) ||
+          session.joinedUserIds.has(authenticatedUser.id)
+        ) {
+          return callback?.({ active: false });
+        }
+        const callerInfo = session.participantInfo.get(session.callerId) || {
+          id: session.callerId,
+          name: 'Caller',
+          uid: 0,
+        };
+        return callback?.({
+          active: true,
+          call: {
+            callId: session.callId,
+            conversationId: session.conversationId,
+            projectId: session.projectId,
+            type: session.type,
+            channelName: session.channelName,
+            caller: { id: callerInfo.id, name: callerInfo.name },
+            groupName: session.groupName,
+          },
+        });
+      } catch (err) {
+        console.error('[Socket] call:check error:', err);
+        return callback?.({ active: false });
+      }
+    });
 
     socket.on('call:accept', async (payload: { callId?: string }, callback?: (res: any) => void) => {
       try {
