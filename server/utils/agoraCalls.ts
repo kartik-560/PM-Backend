@@ -35,9 +35,8 @@ export function deriveAgoraUid(userId: string): number {
   return raw === 0 ? 1 : raw;
 }
 
-export function mintAgoraVoiceToken(
-  companyId: number,
-  conversationId: string,
+export function mintAgoraVoiceTokenForChannel(
+  channelName: string,
   userId: string
 ): { appId: string; channelName: string; token: string; uid: number; expiresIn: number } | null {
   const config = getAgoraConfig();
@@ -45,7 +44,6 @@ export function mintAgoraVoiceToken(
     return null;
   }
 
-  const channelName = buildTenantChannelName(companyId, conversationId);
   const uid = deriveAgoraUid(userId);
   const expiresIn = AGORA_TOKEN_EXPIRY_SECONDS;
 
@@ -66,4 +64,13 @@ export function mintAgoraVoiceToken(
     uid,
     expiresIn,
   };
+}
+
+export function mintAgoraVoiceToken(
+  companyId: number,
+  conversationId: string,
+  userId: string
+): { appId: string; channelName: string; token: string; uid: number; expiresIn: number } | null {
+  const channelName = buildTenantChannelName(companyId, conversationId);
+  return mintAgoraVoiceTokenForChannel(channelName, userId);
 }

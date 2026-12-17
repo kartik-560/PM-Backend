@@ -3,16 +3,71 @@ import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { AuthRequest, requireAuth } from '../auth.js';
 import { canAccessProjectChat } from './chat.js';
-import { mintAgoraVoiceToken } from '../utils/agoraCalls.js';
+import { mintAgoraVoiceToken, mintAgoraVoiceTokenForChannel } from '../utils/agoraCalls.js';
+import { getAuthorizedCallSession, isUserBusyInCall, isUserOnline } from '../socket.js';
 
 const router = Router();
 
-const CallTokenSchema = z.object({
-  conversationId: z.string().trim().min(1, 'conversationId is required'),
-  type: z.enum(['direct', 'group']).optional(),
+const CallTokenSchema = z
+  .object({
+    callId: z.string().trim().min(1).optional(),
+    conversationId: z.string().trim().min(1).optional(),
+    type: z.enum(['direct', 'group']).optional(),
+  })
+  .refine((data) => Boolean(data.callId || data.conversationId), {
+    message: 'callId or conversationId is required',
+  });
+
+// GET /api/calls/directory - List active company members with live presence for calling
+router.get('/directory', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const companyId = req.tenantId!;
+
+    const users = await prisma.user.findMany({
+      where: {
+        companyId,
+        deletedAt: null,
+        id: { not: user.id },
+      },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        department: true,
+        avatarUrl: true,
+        roleDefinition: {
+          select: { name: true },
+        },
+      },
+      orderBy: { name: 'asc' },
+    });
+
+    const members = users.map((u) => {
+      const presence: 'online' | 'in_call' | 'offline' = isUserBusyInCall(u.id)
+        ? 'in_call'
+        : isUserOnline(u.id)
+          ? 'online'
+          : 'offline';
+
+      return {
+        id: u.id,
+        name: u.name,
+        role: u.roleDefinition?.name || u.role || 'Member',
+        department: u.department || null,
+        avatarUrl: u.avatarUrl || null,
+        presence,
+      };
+    });
+
+    return res.json({ members });
+  } catch (error) {
+    console.error('[Calls] Failed to load company call directory:', error);
+    return res.status(500).json({ error: 'Failed to load company call directory' });
+  }
 });
 
-// POST /api/calls/token - Mint a 30-minute Agora RTC voice token for an authorized chat conversation
+// POST /api/calls/token - Mint a 30-minute Agora RTC voice token for an authorized call or conversation
 router.post('/token', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
@@ -23,7 +78,29 @@ router.post('/token', requireAuth, async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid request' });
     }
 
-    const { conversationId } = parsed.data;
+    const { callId, conversationId } = parsed.data;
+
+    if (callId) {
+      const session = getAuthorizedCallSession(callId, user.id, companyId);
+      if (!session) {
+        return res.status(403).json({
+          error: 'Forbidden: Call is no longer active or you are not an authorized participant.',
+        });
+      }
+
+      const minted = mintAgoraVoiceTokenForChannel(session.channelName, user.id);
+      if (!minted) {
+        return res.status(503).json({
+          error: 'Voice calling is not configured on the server (missing AGORA_APP_ID or AGORA_APP_CERTIFICATE).',
+        });
+      }
+
+      return res.json(minted);
+    }
+
+    if (!conversationId) {
+      return res.status(400).json({ error: 'callId or conversationId is required' });
+    }
 
     const conversation = await prisma.chatConversation.findFirst({
       where: {

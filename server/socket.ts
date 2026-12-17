@@ -23,36 +23,93 @@ interface CallParticipantInfo {
   id: string;
   name: string;
   uid: number;
+  joinedAt: number;
 }
 
-interface CallSession {
+interface InvitedUserState {
+  id: string;
+  name: string;
+  invitedAt: number;
+  timeoutHandle?: NodeJS.Timeout;
+}
+
+export interface CallSession {
   callId: string;
   companyId: number;
   conversationId: string;
   projectId: string;
   type: 'direct' | 'group';
   channelName: string;
+  hostId: string;
   callerId: string;
   callerName: string;
+  label: string;
   groupName?: string;
-  targetUserIds: string[];
-  joinedUserIds: Set<string>;
-  participantInfo: Map<string, CallParticipantInfo>;
-  timeoutHandle?: NodeJS.Timeout;
+  participants: Map<string, CallParticipantInfo>;
+  invitedUsers: Map<string, InvitedUserState>;
   createdAt: number;
 }
 
+const MAX_CALL_PARTICIPANTS = 8;
 const activeCalls = new Map<string, CallSession>();
 const busyUsers = new Map<string, string>(); // userId -> callId
+
+export function isUserBusyInCall(userId: string): boolean {
+  return Boolean(userId && busyUsers.has(userId));
+}
+
+export function getAuthorizedCallSession(
+  callId: string,
+  userId: string,
+  companyId: number
+): CallSession | null {
+  const session = activeCalls.get(callId);
+  if (!session || session.companyId !== companyId) return null;
+  if (!session.participants.has(userId) && !session.invitedUsers.has(userId)) {
+    return null;
+  }
+  return session;
+}
+
+function getParticipantsSnapshot(session: CallSession) {
+  return Array.from(session.participants.values()).map((p) => ({
+    id: p.id,
+    name: p.name,
+    uid: p.uid,
+  }));
+}
+
+function getRingingSnapshot(session: CallSession) {
+  return Array.from(session.invitedUsers.values()).map((inv) => ({
+    id: inv.id,
+    name: inv.name,
+  }));
+}
+
+function broadcastParticipantsUpdated(session: CallSession) {
+  const payload = {
+    callId: session.callId,
+    conversationId: session.conversationId,
+    type: session.type,
+    participants: getParticipantsSnapshot(session),
+    ringing: getRingingSnapshot(session),
+  };
+  for (const uid of session.participants.keys()) {
+    emitToUser(uid, 'call:participants-updated', payload);
+  }
+}
 
 function cleanupCallSession(callId: string) {
   const session = activeCalls.get(callId);
   if (!session) return;
-  if (session.timeoutHandle) {
-    clearTimeout(session.timeoutHandle);
-    session.timeoutHandle = undefined;
+  for (const inv of session.invitedUsers.values()) {
+    if (inv.timeoutHandle) {
+      clearTimeout(inv.timeoutHandle);
+      inv.timeoutHandle = undefined;
+    }
   }
-  for (const uid of session.joinedUserIds) {
+  session.invitedUsers.clear();
+  for (const uid of session.participants.keys()) {
     if (busyUsers.get(uid) === callId) {
       busyUsers.delete(uid);
     }
@@ -64,7 +121,9 @@ function cleanupCallSession(callId: string) {
 }
 
 function getAllInvolvedUserIds(session: CallSession): string[] {
-  return Array.from(new Set([session.callerId, ...session.targetUserIds, ...session.joinedUserIds]));
+  return Array.from(
+    new Set([session.callerId, ...session.participants.keys(), ...session.invitedUsers.keys()])
+  );
 }
 
 export function isUserOnline(userId: string): boolean {
@@ -160,15 +219,18 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         void markAllUndeliveredForUser(authenticatedUserId, authenticatedUser.companyId);
 
         // Re-emit any still-ringing incoming call to this newly connected socket (cold-launch / reconnect sync)
+        const nowTs = Date.now();
         for (const session of activeCalls.values()) {
+          const inv = session.invitedUsers.get(authenticatedUserId);
           if (
             session.companyId === authenticatedUser.companyId &&
-            session.targetUserIds.includes(authenticatedUserId) &&
-            !session.joinedUserIds.has(authenticatedUserId)
+            inv &&
+            nowTs - inv.invitedAt < 50_000 &&
+            !session.participants.has(authenticatedUserId)
           ) {
-            const callerInfo = session.participantInfo.get(session.callerId) || {
+            const callerInfo = session.participants.get(session.callerId) || {
               id: session.callerId,
-              name: 'Caller',
+              name: session.callerName || 'Caller',
               uid: 0,
             };
             socket.emit('call:incoming', {
@@ -179,6 +241,7 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
               channelName: session.channelName,
               caller: { id: callerInfo.id, name: callerInfo.name },
               groupName: session.groupName,
+              participants: getParticipantsSnapshot(session),
             });
           }
         }
@@ -373,19 +436,119 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
     });
 
     // ── Voice Call Signaling (In-Memory Ephemeral State) ───────────────────
-    const handleUserLeaveOrEndCall = (userId: string, callId: string, reason: 'ended' | 'disconnected' = 'ended') => {
+    const scheduleInviteeTimeout = (session: CallSession, targetId: string) => {
+      const inv = session.invitedUsers.get(targetId);
+      if (!inv) return;
+      if (inv.timeoutHandle) {
+        clearTimeout(inv.timeoutHandle);
+      }
+      inv.timeoutHandle = setTimeout(() => {
+        const live = activeCalls.get(session.callId);
+        if (!live) return;
+        const stillInvited = live.invitedUsers.get(targetId);
+        if (!stillInvited) return;
+
+        live.invitedUsers.delete(targetId);
+        emitToUser(targetId, 'call:missed', {
+          callId: live.callId,
+          conversationId: live.conversationId,
+        });
+
+        // Only terminate the call if the host/caller is alone with no remaining invitees
+        if (live.participants.size <= 1 && live.invitedUsers.size === 0) {
+          const involved = getAllInvolvedUserIds(live);
+          cleanupCallSession(live.callId);
+          for (const uid of involved) {
+            if (uid !== targetId) {
+              emitToUser(uid, 'call:missed', {
+                callId: live.callId,
+                conversationId: live.conversationId,
+              });
+            }
+          }
+        } else {
+          broadcastParticipantsUpdated(live);
+        }
+      }, 50_000);
+    };
+
+    const dispatchIncomingAlert = (
+      session: CallSession,
+      targetId: string,
+      opts?: { addedBy?: string }
+    ) => {
+      const callerInfo = session.participants.get(session.callerId) || {
+        id: session.callerId,
+        name: session.callerName,
+      };
+
+      emitToUser(targetId, 'call:incoming', {
+        callId: session.callId,
+        conversationId: session.conversationId,
+        projectId: session.projectId,
+        type: session.type,
+        channelName: session.channelName,
+        caller: { id: callerInfo.id, name: callerInfo.name },
+        groupName: session.groupName,
+        addedBy: opts?.addedBy,
+        participants: getParticipantsSnapshot(session),
+      });
+
+      const pushParams = new URLSearchParams({
+        incomingCallId: session.callId,
+        conversationId: session.conversationId,
+        callType: session.type,
+        callerName: opts?.addedBy || callerInfo.name,
+      });
+      if (session.groupName) {
+        pushParams.set('groupName', session.groupName);
+      }
+
+      void sendPushToUser({
+        companyId: session.companyId,
+        userId: targetId,
+        title:
+          session.type === 'group'
+            ? `Incoming Group Call (${session.groupName || 'Team Call'})`
+            : `Incoming Call from ${callerInfo.name}`,
+        body: opts?.addedBy
+          ? `${opts.addedBy} invited you to join the call`
+          : session.type === 'group'
+            ? `${callerInfo.name} started a voice call`
+            : 'Tap to answer voice call',
+        url: `/dashboard?${pushParams.toString()}`,
+        tag: `call-${session.callId}`,
+        ttlSeconds: 50,
+        urgency: 'high',
+        data: {
+          type: 'INCOMING_CALL',
+          callId: session.callId,
+          conversationId: session.conversationId,
+          projectId: session.projectId,
+          callType: session.type,
+          callerId: callerInfo.id,
+          callerName: opts?.addedBy || callerInfo.name,
+          groupName: session.groupName || null,
+        },
+      });
+    };
+
+    const handleUserLeaveOrEndCall = (
+      userId: string,
+      callId: string,
+      reason: 'ended' | 'disconnected' = 'ended'
+    ) => {
       const session = activeCalls.get(callId);
       if (!session) return;
 
-      session.joinedUserIds.delete(userId);
-      session.participantInfo.delete(userId);
+      session.participants.delete(userId);
       if (busyUsers.get(userId) === callId) {
         busyUsers.delete(userId);
       }
 
       const shouldTerminate =
-        session.type === 'direct' ||
-        session.joinedUserIds.size <= 1;
+        session.participants.size === 0 ||
+        (session.participants.size === 1 && session.invitedUsers.size === 0);
 
       if (shouldTerminate) {
         const involved = getAllInvolvedUserIds(session);
@@ -399,8 +562,8 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
           });
         }
       } else {
-        const remainingParticipants = Array.from(session.participantInfo.values());
-        for (const uid of session.joinedUserIds) {
+        const remainingParticipants = getParticipantsSnapshot(session);
+        for (const uid of session.participants.keys()) {
           emitToUser(uid, 'call:participant:left', {
             callId,
             conversationId: session.conversationId,
@@ -408,23 +571,157 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             participants: remainingParticipants,
           });
         }
+        broadcastParticipantsUpdated(session);
       }
     };
 
     socket.on(
       'call:initiate',
       async (
-        payload: { conversationId?: string; type?: 'direct' | 'group' },
+        payload: {
+          conversationId?: string;
+          type?: 'direct' | 'group';
+          targetUserIds?: string[];
+          groupName?: string;
+        },
         callback?: (res: any) => void
       ) => {
         try {
-          if (!authenticatedUser?.id || !authenticatedUser.companyId || !payload?.conversationId) {
+          if (!authenticatedUser?.id || !authenticatedUser.companyId) {
             callback?.({ error: 'Invalid call request' });
             return;
           }
 
           if (busyUsers.has(authenticatedUser.id)) {
             callback?.({ error: 'You are already in an active call.' });
+            return;
+          }
+
+          const callId = crypto.randomUUID();
+          const callerInfo: CallParticipantInfo = {
+            id: authenticatedUser.id,
+            name: authenticatedUser.name || 'Team Member',
+            uid: deriveAgoraUid(authenticatedUser.id),
+            joinedAt: Date.now(),
+          };
+
+          // Path A: Company-wide call via targetUserIds
+          if (Array.isArray(payload?.targetUserIds) && payload.targetUserIds.length > 0) {
+            const uniqueTargets = Array.from(
+              new Set(
+                payload.targetUserIds
+                  .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+                  .filter((id) => id !== authenticatedUser.id)
+              )
+            );
+
+            if (uniqueTargets.length === 0) {
+              callback?.({ error: 'Select at least one team member to call.' });
+              return;
+            }
+            if (uniqueTargets.length >= MAX_CALL_PARTICIPANTS) {
+              callback?.({ error: `Maximum ${MAX_CALL_PARTICIPANTS} participants allowed per call.` });
+              return;
+            }
+
+            const targetUsers = await prisma.user.findMany({
+              where: {
+                id: { in: uniqueTargets },
+                companyId: authenticatedUser.companyId,
+                deletedAt: null,
+              },
+              select: { id: true, name: true },
+            });
+
+            if (targetUsers.length === 0) {
+              callback?.({ error: 'No valid team members found in your company.' });
+              return;
+            }
+
+            const availableTargets: Array<{ id: string; name: string }> = [];
+            const busySkippedNames: string[] = [];
+            for (const u of targetUsers) {
+              if (busyUsers.has(u.id)) {
+                busySkippedNames.push(u.name);
+              } else {
+                availableTargets.push(u);
+              }
+            }
+
+            if (availableTargets.length === 0) {
+              if (targetUsers.length === 1) {
+                socket.emit('call:busy', { conversationId: '', targetUserId: targetUsers[0].id });
+                callback?.({ error: `${targetUsers[0].name} is busy on another call.`, busy: true });
+              } else {
+                callback?.({ error: 'All selected members are currently on another call.', busy: true });
+              }
+              return;
+            }
+
+            const callType: 'direct' | 'group' =
+              availableTargets.length === 1 && !payload.groupName?.trim() ? 'direct' : 'group';
+            const cleanGroupName = payload.groupName?.trim()
+              ? payload.groupName.trim().slice(0, 80)
+              : callType === 'group'
+                ? `${callerInfo.name.split(' ')[0]}'s Group Call`
+                : undefined;
+            const channelName = buildTenantChannelName(authenticatedUser.companyId, callId);
+
+            const session: CallSession = {
+              callId,
+              companyId: authenticatedUser.companyId,
+              conversationId: '',
+              projectId: '',
+              type: callType,
+              channelName,
+              hostId: authenticatedUser.id,
+              callerId: authenticatedUser.id,
+              callerName: callerInfo.name,
+              label: cleanGroupName || availableTargets[0].name,
+              groupName: cleanGroupName,
+              participants: new Map([[authenticatedUser.id, callerInfo]]),
+              invitedUsers: new Map(
+                availableTargets.map((u) => [u.id, { id: u.id, name: u.name, invitedAt: Date.now() }])
+              ),
+              createdAt: Date.now(),
+            };
+
+            activeCalls.set(callId, session);
+            busyUsers.set(authenticatedUser.id, callId);
+
+            for (const target of availableTargets) {
+              scheduleInviteeTimeout(session, target.id);
+              dispatchIncomingAlert(session, target.id);
+            }
+
+            const participants = getParticipantsSnapshot(session);
+            const ringing = getRingingSnapshot(session);
+            socket.emit('call:started', {
+              callId,
+              conversationId: '',
+              projectId: '',
+              type: callType,
+              channelName,
+              groupName: cleanGroupName,
+              participants,
+              ringing,
+            });
+            callback?.({
+              ok: true,
+              callId,
+              channelName,
+              type: callType,
+              groupName: cleanGroupName,
+              participants,
+              ringing,
+              skippedBusyNames: busySkippedNames,
+            });
+            return;
+          }
+
+          // Path B: Existing Chat-Header call via conversationId
+          if (!payload?.conversationId) {
+            callback?.({ error: 'Invalid call request' });
             return;
           }
 
@@ -479,14 +776,21 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             groupName = proj?.name || 'Group Discussion';
           }
 
-          const callId = crypto.randomUUID();
-          const channelName = buildTenantChannelName(authenticatedUser.companyId, conv.id);
-          const callerInfo: CallParticipantInfo = {
-            id: authenticatedUser.id,
-            name: authenticatedUser.name || 'Team Member',
-            uid: deriveAgoraUid(authenticatedUser.id),
-          };
+          const cappedTargets = otherParticipantIds
+            .filter((uid) => !busyUsers.has(uid))
+            .slice(0, MAX_CALL_PARTICIPANTS - 1);
 
+          if (cappedTargets.length === 0) {
+            callback?.({ error: 'All members in this conversation are currently on another call.', busy: true });
+            return;
+          }
+
+          const targetUsers = await prisma.user.findMany({
+            where: { id: { in: cappedTargets }, companyId: authenticatedUser.companyId, deletedAt: null },
+            select: { id: true, name: true },
+          });
+
+          const channelName = buildTenantChannelName(authenticatedUser.companyId, conv.id);
           const session: CallSession = {
             callId,
             companyId: authenticatedUser.companyId,
@@ -494,35 +798,28 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             projectId: conv.projectId,
             type: callType,
             channelName,
+            hostId: authenticatedUser.id,
             callerId: authenticatedUser.id,
             callerName: callerInfo.name,
+            label: groupName || targetUsers[0]?.name || 'Voice Call',
             groupName,
-            targetUserIds: otherParticipantIds,
-            joinedUserIds: new Set([authenticatedUser.id]),
-            participantInfo: new Map([[authenticatedUser.id, callerInfo]]),
+            participants: new Map([[authenticatedUser.id, callerInfo]]),
+            invitedUsers: new Map(
+              targetUsers.map((u) => [u.id, { id: u.id, name: u.name, invitedAt: Date.now() }])
+            ),
             createdAt: Date.now(),
           };
-
-          // Auto-timeout unanswered calls after 50 seconds to allow cold-booted PWAs to connect
-          session.timeoutHandle = setTimeout(() => {
-            const live = activeCalls.get(callId);
-            if (!live) return;
-            if (live.joinedUserIds.size <= 1) {
-              const involved = getAllInvolvedUserIds(live);
-              cleanupCallSession(callId);
-              for (const uid of involved) {
-                emitToUser(uid, 'call:missed', {
-                  callId,
-                  conversationId: live.conversationId,
-                });
-              }
-            }
-          }, 50_000);
 
           activeCalls.set(callId, session);
           busyUsers.set(authenticatedUser.id, callId);
 
-          const participants = Array.from(session.participantInfo.values());
+          for (const target of targetUsers) {
+            scheduleInviteeTimeout(session, target.id);
+            dispatchIncomingAlert(session, target.id);
+          }
+
+          const participants = getParticipantsSnapshot(session);
+          const ringing = getRingingSnapshot(session);
           socket.emit('call:started', {
             callId,
             conversationId: conv.id,
@@ -531,6 +828,7 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             channelName,
             groupName,
             participants,
+            ringing,
           });
           callback?.({
             ok: true,
@@ -539,59 +837,98 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             type: callType,
             groupName,
             participants,
+            ringing,
           });
-
-          for (const targetId of otherParticipantIds) {
-            emitToUser(targetId, 'call:incoming', {
-              callId,
-              conversationId: conv.id,
-              projectId: conv.projectId,
-              type: callType,
-              channelName,
-              caller: { id: callerInfo.id, name: callerInfo.name },
-              groupName,
-            });
-
-            const pushParams = new URLSearchParams({
-              incomingCallId: callId,
-              conversationId: conv.id,
-              callType,
-              callerName: callerInfo.name,
-            });
-            if (groupName) {
-              pushParams.set('groupName', groupName);
-            }
-
-            void sendPushToUser({
-              companyId: authenticatedUser.companyId,
-              userId: targetId,
-              title:
-                callType === 'group'
-                  ? `Incoming Group Call (${groupName || 'Chat'})`
-                  : `Incoming Call from ${callerInfo.name}`,
-              body:
-                callType === 'group'
-                  ? `${callerInfo.name} started a voice call`
-                  : 'Tap to answer voice call',
-              url: `/dashboard?${pushParams.toString()}`,
-              tag: `call-${callId}`,
-              ttlSeconds: 50,
-              urgency: 'high',
-              data: {
-                type: 'INCOMING_CALL',
-                callId,
-                conversationId: conv.id,
-                projectId: conv.projectId,
-                callType,
-                callerId: callerInfo.id,
-                callerName: callerInfo.name,
-                groupName: groupName || null,
-              },
-            });
-          }
         } catch (err) {
           console.error('[Socket] call:initiate error:', err);
           callback?.({ error: 'Failed to initiate call' });
+        }
+      }
+    );
+
+    socket.on(
+      'call:add-member',
+      async (
+        payload: { callId?: string; targetUserId?: string },
+        callback?: (res: any) => void
+      ) => {
+        try {
+          const callId = payload?.callId;
+          const targetUserId = payload?.targetUserId;
+          if (!authenticatedUser?.id || !authenticatedUser.companyId || !callId || !targetUserId) {
+            callback?.({ error: 'Invalid invite payload.' });
+            return;
+          }
+
+          const session = activeCalls.get(callId);
+          if (!session || session.companyId !== authenticatedUser.companyId) {
+            callback?.({ error: 'Call is no longer active.' });
+            return;
+          }
+
+          if (!session.participants.has(authenticatedUser.id)) {
+            callback?.({ error: 'Only active call participants can add members.' });
+            return;
+          }
+
+          if (session.participants.has(targetUserId) || session.invitedUsers.has(targetUserId)) {
+            callback?.({ ok: true, alreadyInCall: true });
+            return;
+          }
+
+          if (session.participants.size + session.invitedUsers.size >= MAX_CALL_PARTICIPANTS) {
+            const msg = `Maximum ${MAX_CALL_PARTICIPANTS} participants reached for this call.`;
+            socket.emit('call:add-member-failed', { callId, targetUserId, message: msg });
+            callback?.({ error: msg });
+            return;
+          }
+
+          const targetUser = await prisma.user.findFirst({
+            where: {
+              id: targetUserId,
+              companyId: authenticatedUser.companyId,
+              deletedAt: null,
+            },
+            select: { id: true, name: true },
+          });
+          if (!targetUser) {
+            callback?.({ error: 'Team member not found.' });
+            return;
+          }
+
+          if (busyUsers.has(targetUser.id)) {
+            const msg = `${targetUser.name} is currently on another call.`;
+            socket.emit('call:add-member-failed', { callId, targetUserId, message: msg });
+            callback?.({ error: msg });
+            return;
+          }
+
+          if (session.type === 'direct') {
+            session.type = 'group';
+            if (!session.groupName) {
+              session.groupName = `${session.callerName.split(' ')[0]}'s Group Call`;
+            }
+          }
+
+          session.invitedUsers.set(targetUser.id, {
+            id: targetUser.id,
+            name: targetUser.name,
+            invitedAt: Date.now(),
+          });
+          scheduleInviteeTimeout(session, targetUser.id);
+          dispatchIncomingAlert(session, targetUser.id, {
+            addedBy: authenticatedUser.name || 'Team Member',
+          });
+          broadcastParticipantsUpdated(session);
+
+          callback?.({
+            ok: true,
+            participants: getParticipantsSnapshot(session),
+            ringing: getRingingSnapshot(session),
+          });
+        } catch (err) {
+          console.error('[Socket] call:add-member error:', err);
+          callback?.({ error: 'Failed to add member to call.' });
         }
       }
     );
@@ -603,17 +940,19 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
           return callback?.({ active: false });
         }
         const session = activeCalls.get(callId);
+        const inv = session?.invitedUsers.get(authenticatedUser.id);
         if (
           !session ||
           session.companyId !== authenticatedUser.companyId ||
-          !session.targetUserIds.includes(authenticatedUser.id) ||
-          session.joinedUserIds.has(authenticatedUser.id)
+          !inv ||
+          Date.now() - inv.invitedAt >= 50_000 ||
+          session.participants.has(authenticatedUser.id)
         ) {
           return callback?.({ active: false });
         }
-        const callerInfo = session.participantInfo.get(session.callerId) || {
+        const callerInfo = session.participants.get(session.callerId) || {
           id: session.callerId,
-          name: 'Caller',
+          name: session.callerName || 'Caller',
           uid: 0,
         };
         return callback?.({
@@ -626,6 +965,7 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             channelName: session.channelName,
             caller: { id: callerInfo.id, name: callerInfo.name },
             groupName: session.groupName,
+            participants: getParticipantsSnapshot(session),
           },
         });
       } catch (err) {
@@ -648,26 +988,30 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
           return;
         }
 
-        if (!session.targetUserIds.includes(authenticatedUser.id)) {
+        const isInvited = session.invitedUsers.has(authenticatedUser.id);
+        const alreadyJoined = session.participants.has(authenticatedUser.id);
+        if (!isInvited && !alreadyJoined) {
           callback?.({ error: 'You are not invited to this call.' });
           return;
         }
 
-        if (session.timeoutHandle) {
-          clearTimeout(session.timeoutHandle);
-          session.timeoutHandle = undefined;
+        const existingInvite = session.invitedUsers.get(authenticatedUser.id);
+        if (existingInvite?.timeoutHandle) {
+          clearTimeout(existingInvite.timeoutHandle);
         }
+        session.invitedUsers.delete(authenticatedUser.id);
 
         const accepterInfo: CallParticipantInfo = {
           id: authenticatedUser.id,
           name: authenticatedUser.name || 'Team Member',
           uid: deriveAgoraUid(authenticatedUser.id),
+          joinedAt: Date.now(),
         };
-        session.joinedUserIds.add(authenticatedUser.id);
-        session.participantInfo.set(authenticatedUser.id, accepterInfo);
+        session.participants.set(authenticatedUser.id, accepterInfo);
         busyUsers.set(authenticatedUser.id, callId);
 
-        const participants = Array.from(session.participantInfo.values());
+        const participants = getParticipantsSnapshot(session);
+        const ringing = getRingingSnapshot(session);
 
         // Stop ringing on accepter's other open tabs
         emitToUser(authenticatedUser.id, 'call:handled', {
@@ -676,14 +1020,16 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         });
 
         // Notify caller and all joined participants
-        for (const uid of session.joinedUserIds) {
+        for (const uid of session.participants.keys()) {
           emitToUser(uid, 'call:accepted', {
             callId,
             conversationId: session.conversationId,
-            acceptedBy: accepterInfo,
+            acceptedBy: { id: accepterInfo.id, name: accepterInfo.name, uid: accepterInfo.uid },
             participants,
+            ringing,
           });
         }
+        broadcastParticipantsUpdated(session);
 
         callback?.({
           ok: true,
@@ -694,6 +1040,7 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
           channelName: session.channelName,
           groupName: session.groupName,
           participants,
+          ringing,
         });
       } catch (err) {
         console.error('[Socket] call:accept error:', err);
@@ -708,21 +1055,32 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         const session = activeCalls.get(callId);
         if (!session || session.companyId !== authenticatedUser.companyId) return;
 
+        const inv = session.invitedUsers.get(authenticatedUser.id);
+        if (inv?.timeoutHandle) {
+          clearTimeout(inv.timeoutHandle);
+        }
+        session.invitedUsers.delete(authenticatedUser.id);
+
         emitToUser(authenticatedUser.id, 'call:handled', {
           callId,
           action: 'rejected',
         });
 
-        if (session.type === 'direct' && session.joinedUserIds.size <= 1) {
+        if (session.participants.size + session.invitedUsers.size <= 1) {
+          const involved = getAllInvolvedUserIds(session);
           cleanupCallSession(callId);
-          emitToUser(session.callerId, 'call:rejected', {
-            callId,
-            conversationId: session.conversationId,
-            rejectedBy: {
-              id: authenticatedUser.id,
-              name: authenticatedUser.name || 'Team Member',
-            },
-          });
+          for (const uid of involved) {
+            emitToUser(uid, 'call:rejected', {
+              callId,
+              conversationId: session.conversationId,
+              rejectedBy: {
+                id: authenticatedUser.id,
+                name: authenticatedUser.name || 'Team Member',
+              },
+            });
+          }
+        } else {
+          broadcastParticipantsUpdated(session);
         }
       } catch (err) {
         console.error('[Socket] call:reject error:', err);
