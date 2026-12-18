@@ -59,6 +59,34 @@ if (hasCloudinaryCredentials) {
   }
 }
 
+export function getCloudinarySigningConfig(): {
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+} | null {
+  if (!hasCloudinaryCredentials) return null;
+  const cfg = cloudinary.config();
+  const cloudName = cloudinaryCloudName || (cfg.cloud_name as string | undefined) || '';
+  const apiKey = cloudinaryApiKey || (cfg.api_key as string | undefined) || '';
+  const apiSecret = cloudinaryApiSecret || (cfg.api_secret as string | undefined) || '';
+  if (!cloudName || !apiKey || !apiSecret) return null;
+  return { cloudName, apiKey, apiSecret };
+}
+
+export function signCloudinaryUpload(params: { timestamp: number; folder: string }): string | null {
+  const cfg = getCloudinarySigningConfig();
+  if (!cfg) return null;
+  return cloudinary.utils.api_sign_request(
+    { timestamp: params.timestamp, folder: params.folder },
+    cfg.apiSecret
+  );
+}
+
+export async function destroyCloudinaryVideo(publicId: string): Promise<void> {
+  if (!hasCloudinaryCredentials || !publicId) return;
+  await cloudinary.uploader.destroy(publicId, { resource_type: 'video' });
+}
+
 // 2. AWS S3 configuration
 const s3Bucket = process.env.AWS_S3_BUCKET || 'fern-foley-documents-vault';
 const hasAwsCredentials = !!(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
@@ -320,8 +348,8 @@ export async function deleteFromS3(key: string): Promise<boolean> {
       if (cloudinaryUrlMatch) {
         const resourceType = cloudinaryUrlMatch[1] as 'image' | 'raw' | 'video';
         let publicId = decodeURIComponent(cloudinaryUrlMatch[2]);
-        if (resourceType === 'image') {
-          // Cloudinary images have their file extension stripped from publicId
+        if (resourceType === 'image' || resourceType === 'video') {
+          // Cloudinary images and videos have their file extension stripped from publicId
           publicId = publicId.replace(/\.[a-zA-Z0-9]+$/, '');
         }
 

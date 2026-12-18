@@ -19,7 +19,12 @@ import {
   MAX_EVIDENCE_FILE_SIZE_BYTES,
   MAX_EVIDENCE_ATTACHMENTS,
 } from '../services/evidenceService.js';
-import { deleteFromS3 } from '../services/s3Service.js';
+import {
+  deleteFromS3,
+  destroyCloudinaryVideo,
+  getCloudinarySigningConfig,
+  signCloudinaryUpload,
+} from '../services/s3Service.js';
 import { requireTenantContext } from '../middleware/tenant.js';
 import { fileUploadLimiter } from '../utils/rateLimiters.js';
 import { buildIssuesWorkbook } from '../services/issueExportService.js';
@@ -109,6 +114,179 @@ const upload = multer({
     fileSize: Math.min(MAX_EVIDENCE_FILE_SIZE_BYTES, SERVERLESS_MAX_UPLOAD_BYTES),
     files: MAX_EVIDENCE_ATTACHMENTS,
   },
+});
+
+const MAX_PROOF_VIDEOS = 2;
+const MAX_PROOF_VIDEO_SIZE_BYTES = 20 * 1024 * 1024;
+const ALLOWED_VIDEO_MIME_TYPES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
+
+interface IncomingVideoPayload {
+  publicId: string;
+  secureUrl: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+}
+
+function parseIncomingVideos(
+  raw: unknown,
+  companyId: number,
+  cloudName: string
+): { videos: IncomingVideoPayload[]; error?: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { videos: [] };
+  }
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { videos: [], error: 'Invalid videos payload format.' };
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    return { videos: [], error: 'Videos payload must be an array.' };
+  }
+  if (parsed.length > MAX_PROOF_VIDEOS) {
+    return { videos: [], error: `Maximum ${MAX_PROOF_VIDEOS} proof videos are allowed per issue.` };
+  }
+
+  const videos: IncomingVideoPayload[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') {
+      return { videos: [], error: 'Invalid video attachment metadata.' };
+    }
+    const { publicId, secureUrl, fileName, fileSize, mimeType } = item as Record<string, unknown>;
+    if (
+      typeof publicId !== 'string' ||
+      typeof secureUrl !== 'string' ||
+      typeof fileName !== 'string' ||
+      typeof mimeType !== 'string' ||
+      typeof fileSize !== 'number'
+    ) {
+      return { videos: [], error: 'Incomplete video attachment metadata.' };
+    }
+    if (!ALLOWED_VIDEO_MIME_TYPES.has(mimeType.toLowerCase())) {
+      return { videos: [], error: 'Only MP4, WEBM, and MOV (QuickTime) videos are allowed.' };
+    }
+    if (!Number.isFinite(fileSize) || fileSize <= 0 || fileSize > MAX_PROOF_VIDEO_SIZE_BYTES) {
+      return { videos: [], error: 'Each proof video must be 20 MB or smaller.' };
+    }
+    if (!publicId.startsWith(`issues/${companyId}/`)) {
+      return { videos: [], error: 'Invalid video storage key for this workspace.' };
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(secureUrl);
+    } catch {
+      return { videos: [], error: 'Invalid video secureUrl.' };
+    }
+    if (
+      parsedUrl.protocol !== 'https:' ||
+      parsedUrl.hostname !== 'res.cloudinary.com' ||
+      !cloudName ||
+      !parsedUrl.pathname.startsWith(`/${cloudName}/video/upload/`)
+    ) {
+      return { videos: [], error: 'Video URL must be a valid Cloudinary upload URL for this workspace.' };
+    }
+
+    videos.push({
+      publicId,
+      secureUrl,
+      fileName: fileName.slice(0, 255),
+      fileSize: Math.round(fileSize),
+      mimeType: mimeType.toLowerCase(),
+    });
+  }
+
+  return { videos };
+}
+
+// POST /api/issues/video-upload-signature - Mint short-lived Cloudinary signature for direct browser video upload
+router.post('/video-upload-signature', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const companyId = req.tenantId!;
+    const { projectId, fileSize, mimeType } = req.body || {};
+
+    if (!projectId || typeof projectId !== 'string') {
+      return res.status(400).json({ error: 'projectId is required.' });
+    }
+    if (typeof mimeType !== 'string' || !ALLOWED_VIDEO_MIME_TYPES.has(mimeType.toLowerCase())) {
+      return res.status(400).json({ error: 'Only MP4, WEBM, and MOV (QuickTime) videos are allowed.' });
+    }
+    if (
+      typeof fileSize !== 'number' ||
+      !Number.isFinite(fileSize) ||
+      fileSize <= 0 ||
+      fileSize > MAX_PROOF_VIDEO_SIZE_BYTES
+    ) {
+      return res.status(400).json({ error: 'Video file size must be between 1 byte and 20 MB.' });
+    }
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, companyId },
+      select: { id: true },
+    });
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found.' });
+    }
+
+    const ctx = await getUserHierarchyContext(req.user!.id);
+    if (!canViewProject(ctx, project.id)) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this project.' });
+    }
+
+    const cfg = getCloudinarySigningConfig();
+    if (!cfg) {
+      return res.status(503).json({ error: 'Video storage (Cloudinary) is not configured on the server.' });
+    }
+
+    const timestamp = Math.round(Date.now() / 1000);
+    const folder = `issues/${companyId}/${project.id}/videos`;
+    const signature = signCloudinaryUpload({ timestamp, folder });
+    if (!signature) {
+      return res.status(503).json({ error: 'Failed to generate upload signature.' });
+    }
+
+    return res.json({
+      signature,
+      timestamp,
+      folder,
+      cloudName: cfg.cloudName,
+      apiKey: cfg.apiKey,
+    });
+  } catch (error: any) {
+    console.error('[Issues] Failed to sign video upload:', error);
+    return res.status(500).json({ error: 'Failed to generate video upload signature.' });
+  }
+});
+
+// DELETE /api/issues/video-upload-temp - Clean up an orphaned pre-uploaded video before issue submission
+router.delete('/video-upload-temp', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const companyId = req.tenantId!;
+    const { publicId } = req.body || {};
+    if (typeof publicId !== 'string' || !publicId.startsWith(`issues/${companyId}/`)) {
+      return res.status(400).json({ error: 'Invalid publicId for this workspace.' });
+    }
+
+    const existing = await prisma.issueAttachment.findFirst({
+      where: {
+        issue: { companyId },
+        s3Key: { contains: publicId },
+      },
+      select: { id: true },
+    });
+    if (existing) {
+      return res.status(400).json({ error: 'Cannot delete a video already attached to an issue.' });
+    }
+
+    await destroyCloudinaryVideo(publicId);
+    return res.json({ ok: true });
+  } catch (error: any) {
+    console.error('[Issues] Failed to delete temp video:', error);
+    return res.status(500).json({ error: 'Failed to delete temporary video.' });
+  }
 });
 
 // GET /api/issues/summary - Fast aggregation of issue metrics across authorized projects
@@ -535,6 +713,17 @@ router.post('/', requireAuth, fileUploadLimiter, upload.array('evidence', MAX_EV
       validatedFilesData.push({ file, validation: fileValidation });
     }
 
+    // Parse & validate pre-uploaded proof videos if present (max 2 videos, max 20 MB each)
+    const cloudinaryCfg = getCloudinarySigningConfig();
+    const videoParse = parseIncomingVideos(
+      req.body?.videos,
+      companyId,
+      cloudinaryCfg?.cloudName || ''
+    );
+    if (videoParse.error) {
+      return res.status(400).json({ error: videoParse.error });
+    }
+
     // Upload files to storage (S3 / local fallback)
     const attachmentsToCreate: Array<{
       fileName: string;
@@ -544,6 +733,17 @@ router.post('/', requireAuth, fileUploadLimiter, upload.array('evidence', MAX_EV
       s3Key: string;
       s3Bucket: string;
     }> = [];
+
+    for (const v of videoParse.videos) {
+      attachmentsToCreate.push({
+        fileName: v.fileName,
+        fileSize: v.fileSize,
+        mimeType: v.mimeType,
+        fileType: 'VIDEO',
+        s3Key: v.secureUrl,
+        s3Bucket: 'cloudinary',
+      });
+    }
 
     for (const item of validatedFilesData) {
       const uploadResult = await storeEvidenceAttachment({
@@ -790,6 +990,16 @@ router.get('/:id/attachments/:attachmentId', requireAuth, async (req: AuthReques
       if (!isOwner && !isMember && !isRaiser && !isIssueOwner) {
         return res.status(403).json({ error: 'Forbidden: You do not have access to view evidence for this issue.' });
       }
+    }
+
+    // Redirect Cloudinary videos for native Range streaming (avoids buffering 20 MB in serverless memory)
+    if (
+      !download &&
+      attachment.s3Bucket === 'cloudinary' &&
+      (attachment.fileType === 'VIDEO' || attachment.mimeType.startsWith('video/')) &&
+      attachment.s3Key.startsWith('https://')
+    ) {
+      return res.redirect(attachment.s3Key);
     }
 
     const s3Data = await getFromS3(attachment.s3Key);
@@ -1405,7 +1615,9 @@ router.post(
         where: { id: req.params.id, companyId },
         include: {
           project: { select: { id: true, ownerId: true } },
-          _count: { select: { attachments: true } },
+          attachments: {
+            select: { id: true, fileType: true, mimeType: true },
+          },
         },
       });
 
@@ -1421,13 +1633,34 @@ router.post(
       }
 
       const files = (req.files as Express.Multer.File[]) || [];
-      if (files.length === 0) {
-        return res.status(400).json({ error: 'No image files provided.' });
+      const cloudinaryCfg = getCloudinarySigningConfig();
+      const videoParse = parseIncomingVideos(
+        req.body?.videos,
+        companyId,
+        cloudinaryCfg?.cloudName || ''
+      );
+      if (videoParse.error) {
+        return res.status(400).json({ error: videoParse.error });
+      }
+      const incomingVideos = videoParse.videos;
+
+      if (files.length === 0 && incomingVideos.length === 0) {
+        return res.status(400).json({ error: 'No files or videos provided.' });
       }
 
-      if (issue._count.attachments + files.length > MAX_EVIDENCE_ATTACHMENTS) {
+      const existingVideoCount = issue.attachments.filter(
+        (a) => a.fileType === 'VIDEO' || a.mimeType.startsWith('video/')
+      ).length;
+      const existingFileCount = issue.attachments.length - existingVideoCount;
+
+      if (existingFileCount + files.length > MAX_EVIDENCE_ATTACHMENTS) {
         return res.status(400).json({
-          error: 'Maximum 5 proof images are allowed per issue.',
+          error: `Maximum ${MAX_EVIDENCE_ATTACHMENTS} proof images/files are allowed per issue.`,
+        });
+      }
+      if (existingVideoCount + incomingVideos.length > MAX_PROOF_VIDEOS) {
+        return res.status(400).json({
+          error: `Maximum ${MAX_PROOF_VIDEOS} proof videos are allowed per issue.`,
         });
       }
 
@@ -1484,13 +1717,37 @@ router.post(
         createdAttachments.push(created);
       }
 
+      for (const v of incomingVideos) {
+        const created = await prisma.issueAttachment.create({
+          data: {
+            issueId: issue.id,
+            fileName: v.fileName,
+            fileSize: v.fileSize,
+            mimeType: v.mimeType,
+            fileType: 'VIDEO',
+            s3Key: v.secureUrl,
+            s3Bucket: 'cloudinary',
+          },
+          select: {
+            id: true,
+            issueId: true,
+            fileName: true,
+            fileSize: true,
+            mimeType: true,
+            fileType: true,
+            createdAt: true,
+          },
+        });
+        createdAttachments.push(created);
+      }
+
       await logIssueActivity({
         companyId,
         issueId: issue.id,
         actorId: user.id,
         action: 'ATTACHMENT_ADDED',
-        toValue: `${createdAttachments.length} image${createdAttachments.length === 1 ? '' : 's'}`,
-        summary: `Uploaded ${createdAttachments.length} proof image${createdAttachments.length === 1 ? '' : 's'}`,
+        toValue: `${createdAttachments.length} attachment${createdAttachments.length === 1 ? '' : 's'}`,
+        summary: `Uploaded ${createdAttachments.length} proof attachment${createdAttachments.length === 1 ? '' : 's'}`,
       });
 
       return res.status(201).json({ attachments: createdAttachments });
