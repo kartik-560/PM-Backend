@@ -198,4 +198,183 @@ router.post('/token', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
+// GET /api/calls/history - Cursor-paginated per-user call history
+router.get('/history', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const companyId = Number(req.tenantId!);
+
+    const filter = req.query.filter === 'missed' ? 'missed' : 'all';
+    const rawLimit = parseInt(String(req.query.limit || '20'), 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, rawLimit)) : 20;
+    const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim()
+      ? req.query.cursor.trim()
+      : undefined;
+
+    const where: any = {
+      companyId,
+      userId,
+      deletedAt: null,
+    };
+
+    if (filter === 'missed') {
+      where.direction = 'INCOMING';
+      where.outcome = { in: ['MISSED', 'DECLINED'] };
+    }
+
+    const rows = await prisma.callParticipant.findMany({
+      where,
+      orderBy: [{ invitedAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      include: {
+        call: {
+          include: {
+            participants: {
+              include: {
+                user: {
+                  select: {
+                    id: true,
+                    name: true,
+                    avatarUrl: true,
+                    role: true,
+                    deletedAt: true,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? sliced[sliced.length - 1].id : null;
+
+    const items = sliced.map((row) => ({
+      id: row.id,
+      callId: row.callId,
+      type: row.call.type,
+      groupName: row.call.groupName,
+      status: row.call.status,
+      startedAt: row.call.startedAt,
+      connectedAt: row.call.connectedAt,
+      endedAt: row.call.endedAt,
+      durationSec: row.call.durationSec,
+      myDirection: row.direction,
+      myOutcome: row.outcome,
+      invitedAt: row.invitedAt,
+      otherParticipants: row.call.participants
+        .filter((p) => p.userId !== userId)
+        .map((p) => ({
+          id: p.user.id,
+          name: p.user.name,
+          avatarUrl: p.user.avatarUrl,
+          role: p.user.role,
+          deletedAt: p.user.deletedAt,
+          direction: p.direction,
+          outcome: p.outcome,
+        })),
+    }));
+
+    return res.json({ items, nextCursor });
+  } catch (error) {
+    console.error('[Calls] Failed to fetch call history:', error);
+    return res.status(500).json({ error: 'Failed to fetch call history' });
+  }
+});
+
+// DELETE /api/calls/history/:callId - Soft-delete a single call from the current user's history
+router.delete('/history/:callId', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const companyId = Number(req.tenantId!);
+    const { callId } = req.params;
+
+    const call = await prisma.callLog.findFirst({
+      where: { id: callId, companyId },
+      select: { status: true },
+    });
+
+    if (call && (call.status === 'RINGING' || call.status === 'ACTIVE')) {
+      return res.status(409).json({ error: 'Cannot delete an active call' });
+    }
+
+    const result = await prisma.callParticipant.updateMany({
+      where: {
+        callId,
+        userId,
+        companyId,
+        deletedAt: null,
+      },
+      data: { deletedAt: new Date() },
+    });
+
+    if (result.count === 0) {
+      return res.status(404).json({ error: 'Call history entry not found' });
+    }
+
+    const remainingActiveParticipants = await prisma.callParticipant.count({
+      where: {
+        callId,
+        companyId,
+        deletedAt: null,
+      },
+    });
+
+    if (remainingActiveParticipants === 0) {
+      await prisma.callLog.deleteMany({
+        where: {
+          id: callId,
+          companyId,
+          status: { notIn: ['RINGING', 'ACTIVE'] },
+        },
+      });
+    }
+
+    return res.json({ deleted: true, callId });
+  } catch (error) {
+    console.error('[Calls] Failed to delete call history entry:', error);
+    return res.status(500).json({ error: 'Failed to delete call history entry' });
+  }
+});
+
+// DELETE /api/calls/history - Soft-delete all non-active call history entries for the current user
+router.delete('/history', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const companyId = Number(req.tenantId!);
+
+    const result = await prisma.callParticipant.updateMany({
+      where: {
+        companyId,
+        userId,
+        deletedAt: null,
+        call: {
+          status: { notIn: ['RINGING', 'ACTIVE'] },
+        },
+      },
+      data: { deletedAt: new Date() },
+    });
+
+    if (result.count > 0) {
+      await prisma.callLog.deleteMany({
+        where: {
+          companyId,
+          status: { notIn: ['RINGING', 'ACTIVE'] },
+          participants: {
+            none: { deletedAt: null },
+          },
+        },
+      });
+    }
+
+    return res.json({ clearedCount: result.count });
+  } catch (error) {
+    console.error('[Calls] Failed to clear call history:', error);
+    return res.status(500).json({ error: 'Failed to clear call history' });
+  }
+});
+
 export default router;

@@ -13,6 +13,15 @@ import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sess
 import { isAllowedOrigin } from './utils/origins.js';
 import { buildTenantChannelName, deriveAgoraUid } from './utils/agoraCalls.js';
 import { sendPushToUser } from './services/pushService.js';
+import {
+  cleanupZombieCallsOnStartup,
+  recordCallAccepted,
+  recordCallEndOrLeave,
+  recordCallInitiated,
+  recordCallMemberAdded,
+  recordCallMissedTimeout,
+  recordCallRejected,
+} from './services/callHistoryService.js';
 
 let io: SocketIOServer | null = null;
 
@@ -48,6 +57,7 @@ export interface CallSession {
   participants: Map<string, CallParticipantInfo>;
   invitedUsers: Map<string, InvitedUserState>;
   createdAt: number;
+  connectedAt?: number;
 }
 
 const MAX_CALL_PARTICIPANTS = 8;
@@ -177,6 +187,8 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
     transports: ['websocket', 'polling'],
     allowEIO3: true,
   });
+
+  void cleanupZombieCallsOnStartup();
 
   // Fail-closed Socket Authentication Middleware
   io.use(async (socket: Socket, next) => {
@@ -454,8 +466,15 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
           conversationId: live.conversationId,
         });
 
+        const shouldTerminate = live.participants.size <= 1 && live.invitedUsers.size === 0;
+        void recordCallMissedTimeout({
+          callId: live.callId,
+          targetUserId: targetId,
+          finalizeMissed: shouldTerminate && !live.connectedAt,
+        });
+
         // Only terminate the call if the host/caller is alone with no remaining invitees
-        if (live.participants.size <= 1 && live.invitedUsers.size === 0) {
+        if (shouldTerminate) {
           const involved = getAllInvolvedUserIds(live);
           cleanupCallSession(live.callId);
           for (const uid of involved) {
@@ -541,6 +560,9 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
       const session = activeCalls.get(callId);
       if (!session) return;
 
+      const wasConnected = Boolean(session.connectedAt);
+      const fallbackConnectedAtMs = session.connectedAt;
+
       session.participants.delete(userId);
       if (busyUsers.get(userId) === callId) {
         busyUsers.delete(userId);
@@ -550,9 +572,28 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         session.participants.size === 0 ||
         (session.participants.size === 1 && session.invitedUsers.size === 0);
 
+      void recordCallEndOrLeave({
+        callId,
+        userId,
+        terminated: shouldTerminate,
+        wasConnected,
+        cancelledByCaller: !wasConnected && userId === session.callerId,
+        fallbackConnectedAtMs,
+      });
+
       if (shouldTerminate) {
         const involved = getAllInvolvedUserIds(session);
+        const wasConnected = Boolean(session.connectedAt);
+        const fallbackConnectedAtMs = session.connectedAt;
         cleanupCallSession(callId);
+        void recordCallEndOrLeave({
+          callId,
+          userId: authenticatedUser.id,
+          terminated: true,
+          wasConnected,
+          cancelledByCaller: !wasConnected,
+          fallbackConnectedAtMs,
+        });
         for (const uid of involved) {
           emitToUser(uid, 'call:ended', {
             callId,
@@ -650,6 +691,15 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
 
             if (availableTargets.length === 0) {
               if (targetUsers.length === 1) {
+                void recordCallInitiated({
+                  callId,
+                  companyId: authenticatedUser.companyId,
+                  channelName: buildTenantChannelName(authenticatedUser.companyId, callId),
+                  type: 'direct',
+                  callerId: authenticatedUser.id,
+                  targets: [{ userId: targetUsers[0].id, isBusy: true }],
+                  immediateBusy: true,
+                });
                 socket.emit('call:busy', { conversationId: '', targetUserId: targetUsers[0].id });
                 callback?.({ error: `${targetUsers[0].name} is busy on another call.`, busy: true });
               } else {
@@ -688,6 +738,19 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
 
             activeCalls.set(callId, session);
             busyUsers.set(authenticatedUser.id, callId);
+
+            void recordCallInitiated({
+              callId,
+              companyId: authenticatedUser.companyId,
+              channelName,
+              type: callType,
+              groupName: cleanGroupName,
+              callerId: authenticatedUser.id,
+              targets: targetUsers.map((u) => ({
+                userId: u.id,
+                isBusy: busyUsers.has(u.id),
+              })),
+            });
 
             for (const target of availableTargets) {
               scheduleInviteeTimeout(session, target.id);
@@ -741,6 +804,15 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
               return;
             }
             if (busyUsers.has(targetId)) {
+              void recordCallInitiated({
+                callId,
+                companyId: authenticatedUser.companyId,
+                channelName: buildTenantChannelName(authenticatedUser.companyId, conv.id),
+                type: 'direct',
+                callerId: authenticatedUser.id,
+                targets: [{ userId: targetId, isBusy: true }],
+                immediateBusy: true,
+              });
               socket.emit('call:busy', { conversationId: conv.id, targetUserId: targetId });
               callback?.({ error: 'User is busy on another call.', busy: true });
               return;
@@ -812,6 +884,19 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
 
           activeCalls.set(callId, session);
           busyUsers.set(authenticatedUser.id, callId);
+
+          void recordCallInitiated({
+            callId,
+            companyId: authenticatedUser.companyId,
+            channelName,
+            type: callType,
+            groupName,
+            callerId: authenticatedUser.id,
+            targets: otherParticipantIds.slice(0, MAX_CALL_PARTICIPANTS - 1).map((uid) => ({
+              userId: uid,
+              isBusy: busyUsers.has(uid),
+            })),
+          });
 
           for (const target of targetUsers) {
             scheduleInviteeTimeout(session, target.id);
@@ -915,6 +1000,13 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
             name: targetUser.name,
             invitedAt: Date.now(),
           });
+          void recordCallMemberAdded({
+            callId,
+            companyId: session.companyId,
+            targetUserId: targetUser.id,
+            inviterId: authenticatedUser.id,
+            groupName: session.groupName,
+          });
           scheduleInviteeTimeout(session, targetUser.id);
           dispatchIncomingAlert(session, targetUser.id, {
             addedBy: authenticatedUser.name || 'Team Member',
@@ -1009,6 +1101,14 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         };
         session.participants.set(authenticatedUser.id, accepterInfo);
         busyUsers.set(authenticatedUser.id, callId);
+        if (!session.connectedAt) {
+          session.connectedAt = Date.now();
+        }
+        void recordCallAccepted({
+          callId,
+          userId: authenticatedUser.id,
+          initiatorId: session.callerId,
+        });
 
         const participants = getParticipantsSnapshot(session);
         const ringing = getRingingSnapshot(session);
@@ -1066,7 +1166,14 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
           action: 'rejected',
         });
 
-        if (session.participants.size + session.invitedUsers.size <= 1) {
+        const shouldTerminate = session.participants.size + session.invitedUsers.size <= 1;
+        void recordCallRejected({
+          callId,
+          userId: authenticatedUser.id,
+          finalizeDeclined: shouldTerminate && !session.connectedAt,
+        });
+
+        if (shouldTerminate) {
           const involved = getAllInvolvedUserIds(session);
           cleanupCallSession(callId);
           for (const uid of involved) {
@@ -1095,7 +1202,17 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         if (!session || session.callerId !== authenticatedUser.id) return;
 
         const involved = getAllInvolvedUserIds(session);
+        const wasConnected = Boolean(session.connectedAt);
+        const fallbackConnectedAtMs = session.connectedAt;
         cleanupCallSession(callId);
+        void recordCallEndOrLeave({
+          callId,
+          userId: authenticatedUser.id,
+          terminated: true,
+          wasConnected,
+          cancelledByCaller: !wasConnected,
+          fallbackConnectedAtMs,
+        });
         for (const uid of involved) {
           emitToUser(uid, 'call:ended', {
             callId,

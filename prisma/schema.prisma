@@ -36,6 +36,8 @@ model Company {
   allocations       Allocation[]
   pushSubscriptions PushSubscription[]
   issueActivityLogs IssueActivityLog[]
+  callLogs          CallLog[]
+  callParticipants  CallParticipant[]
 
   @@index([status])
 }
@@ -97,6 +99,9 @@ model User {
   experienceLetter          ExperienceLetter?
   pushSubscriptions         PushSubscription[]
   issueActivityLogs         IssueActivityLog[]  @relation("IssueActivityActor")
+  callsInitiated            CallLog[]           @relation("CallInitiator")
+  callParticipations        CallParticipant[]   @relation("CallParticipants")
+  callInvitesSent           CallParticipant[]   @relation("CallInviter")
 
   @@unique([companyId, phone])
   @@unique([companyId, employeeId])
@@ -739,4 +744,50 @@ model PushSubscription {
   user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([companyId, userId])
+}
+
+model CallLog {
+  id           String            @id @default(cuid())
+  companyId    Int
+  channelName  String
+  type         String            @default("DIRECT") // "DIRECT" | "GROUP"
+  groupName    String?
+  status       String            @default("RINGING") // "RINGING" | "ACTIVE" | "COMPLETED" | "MISSED" | "DECLINED" | "BUSY" | "CANCELLED" | "INTERRUPTED"
+  initiatorId  String?
+  startedAt    DateTime          @default(now())
+  connectedAt  DateTime?
+  endedAt      DateTime?
+  durationSec  Int               @default(0)
+
+  company      Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  initiator    User?             @relation("CallInitiator", fields: [initiatorId], references: [id], onDelete: SetNull)
+  participants CallParticipant[]
+
+  @@index([companyId, startedAt(sort: Desc)])
+  @@index([channelName])
+  @@index([status])
+}
+
+model CallParticipant {
+  id          String    @id @default(cuid())
+  callId      String
+  companyId   Int
+  userId      String
+  invitedById String?
+  direction   String    // "OUTGOING" | "INCOMING"
+  outcome     String    @default("RINGING") // "RINGING" | "ANSWERED" | "MISSED" | "DECLINED" | "BUSY" | "CANCELLED" | "INTERRUPTED"
+  invitedAt   DateTime  @default(now())
+  joinedAt    DateTime?
+  leftAt      DateTime?
+  deletedAt   DateTime?
+
+  call        CallLog   @relation(fields: [callId], references: [id], onDelete: Cascade)
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user        User      @relation("CallParticipants", fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy   User?     @relation("CallInviter", fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@unique([callId, userId])
+  @@index([companyId, userId, deletedAt, invitedAt(sort: Desc)])
+  @@index([callId])
+  @@index([userId])
 }
