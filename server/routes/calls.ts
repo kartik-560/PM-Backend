@@ -18,21 +18,40 @@ const CallTokenSchema = z
     message: 'callId or conversationId is required',
   });
 
-// GET /api/calls/directory - List active company members with live presence for calling
+// GET /api/calls/directory - List active company members with live presence & server-side pagination
 router.get('/directory', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
     const companyId = req.tenantId!;
 
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const presenceFilter = req.query.presence === 'online' ? 'online' : 'all';
+    const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+    const requestedPage = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const requestedLimit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10));
+
+    const where: any = {
+      companyId,
+      deletedAt: null,
+      id: { not: user.id },
+    };
+
+    if (rawSearch) {
+      where.OR = [
+        { name: { contains: rawSearch, mode: 'insensitive' } },
+        { email: { contains: rawSearch, mode: 'insensitive' } },
+        { role: { contains: rawSearch, mode: 'insensitive' } },
+        { department: { contains: rawSearch, mode: 'insensitive' } },
+        { roleDefinition: { is: { name: { contains: rawSearch, mode: 'insensitive' } } } },
+      ];
+    }
+
     const users = await prisma.user.findMany({
-      where: {
-        companyId,
-        deletedAt: null,
-        id: { not: user.id },
-      },
+      where,
       select: {
         id: true,
         name: true,
+        email: true,
         role: true,
         department: true,
         avatarUrl: true,
@@ -43,7 +62,7 @@ router.get('/directory', requireAuth, async (req: AuthRequest, res: Response) =>
       orderBy: { name: 'asc' },
     });
 
-    const members = users.map((u) => {
+    const mapped = users.map((u) => {
       const presence: 'online' | 'in_call' | 'offline' = isUserBusyInCall(u.id)
         ? 'in_call'
         : isUserOnline(u.id)
@@ -53,6 +72,7 @@ router.get('/directory', requireAuth, async (req: AuthRequest, res: Response) =>
       return {
         id: u.id,
         name: u.name,
+        email: u.email || null,
         role: u.roleDefinition?.name || u.role || 'Member',
         department: u.department || null,
         avatarUrl: u.avatarUrl || null,
@@ -60,7 +80,40 @@ router.get('/directory', requireAuth, async (req: AuthRequest, res: Response) =>
       };
     });
 
-    return res.json({ members });
+    const totalAll = mapped.length;
+    const onlineCount = mapped.filter((m) => m.presence === 'online').length;
+    const filtered = presenceFilter === 'online' ? mapped.filter((m) => m.presence === 'online') : mapped;
+
+    if (!hasPagination) {
+      return res.json({
+        members: filtered,
+        pagination: {
+          total: filtered.length,
+          totalAll,
+          onlineCount,
+          page: 1,
+          limit: filtered.length || 10,
+          totalPages: 1,
+        },
+      });
+    }
+
+    const totalPages = Math.max(1, Math.ceil(filtered.length / requestedLimit));
+    const safePage = Math.min(requestedPage, totalPages);
+    const start = (safePage - 1) * requestedLimit;
+    const members = filtered.slice(start, start + requestedLimit);
+
+    return res.json({
+      members,
+      pagination: {
+        total: filtered.length,
+        totalAll,
+        onlineCount,
+        page: safePage,
+        limit: requestedLimit,
+        totalPages,
+      },
+    });
   } catch (error) {
     console.error('[Calls] Failed to load company call directory:', error);
     return res.status(500).json({ error: 'Failed to load company call directory' });
