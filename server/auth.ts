@@ -4,8 +4,10 @@ import { prisma } from '../lib/prisma.js';
 import {
   getUserPermissionKeys,
   hasPermission,
+  isExecutiveTaskAdmin,
   isUnrestrictedUser,
   registerAuthCacheInvalidator,
+  resolveCanAssignGeneralTasks,
 } from './services/permissionService.js';
 import { extractSessionTokenFromCookies, verifySessionToken } from './utils/sessionToken.js';
 
@@ -31,6 +33,8 @@ export interface AuthenticatedUser {
   canManageUsers: boolean;
   bypassPermissions: boolean;
   permissions: string[];
+  canAssignGeneralTasks: boolean;
+  canManageAllGeneralTasks: boolean;
   companyId: number | null;
   company: AuthenticatedCompany | null;
   managerId?: string | null;
@@ -314,6 +318,19 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
         canManageUsers,
         bypassPermissions,
         permissions,
+        canAssignGeneralTasks: resolveCanAssignGeneralTasks({
+          role: roleName,
+          isSuperAdmin,
+          isExecutive,
+          bypassPermissions,
+          permissions,
+        }),
+        canManageAllGeneralTasks: isExecutiveTaskAdmin({
+          role: roleName,
+          isSuperAdmin,
+          isExecutive,
+          bypassPermissions,
+        }),
         companyId: user.companyId ?? null,
         company,
         managerId: user.managerId || null,

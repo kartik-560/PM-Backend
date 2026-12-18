@@ -76,7 +76,92 @@ export const CANONICAL_PERMISSIONS = [
     name: "Add Project Members",
     description: "Can add active users to projects they belong to",
   },
+  {
+    key: "assign_general_tasks",
+    name: "Assign General Tasks to Others",
+    description:
+      "Allows creating and assigning standalone general tasks to any company member. Enabled by default for CEO & CTO.",
+  },
 ] as const;
+
+export function resolveCanAssignGeneralTasks(
+  user: {
+    role?: string | null;
+    isSuperAdmin?: boolean | null;
+    isExecutive?: boolean | null;
+    bypassPermissions?: boolean | null;
+    permissions?: string[] | null;
+    roleDefinition?: {
+      name?: string | null;
+      isSuperAdmin?: boolean | null;
+      isExecutive?: boolean | null;
+      bypassPermissions?: boolean | null;
+    } | null;
+  } | null | undefined,
+  permissionMap?: Record<string, boolean> | null,
+): boolean {
+  if (!user) return false;
+  if (
+    Boolean(
+      user.isSuperAdmin ||
+        user.bypassPermissions ||
+        user.roleDefinition?.isSuperAdmin ||
+        user.roleDefinition?.bypassPermissions,
+    )
+  ) {
+    return true;
+  }
+  if (
+    permissionMap &&
+    typeof permissionMap.assign_general_tasks === "boolean"
+  ) {
+    return permissionMap.assign_general_tasks;
+  }
+  if (
+    Array.isArray(user.permissions) &&
+    user.permissions.includes("assign_general_tasks")
+  ) {
+    return true;
+  }
+  const roleName = String(user.role || user.roleDefinition?.name || "")
+    .trim()
+    .toLowerCase();
+  return Boolean(
+    user.isExecutive ||
+      user.roleDefinition?.isExecutive ||
+      roleName === "ceo" ||
+      roleName === "cto",
+  );
+}
+
+export function isExecutiveTaskAdmin(
+  user: {
+    role?: string | null;
+    isSuperAdmin?: boolean | null;
+    isExecutive?: boolean | null;
+    bypassPermissions?: boolean | null;
+    roleDefinition?: {
+      name?: string | null;
+      isSuperAdmin?: boolean | null;
+      isExecutive?: boolean | null;
+      bypassPermissions?: boolean | null;
+    } | null;
+  } | null | undefined,
+): boolean {
+  if (!user) return false;
+  const roleName = String(user.role || user.roleDefinition?.name || "")
+    .trim()
+    .toLowerCase();
+  return Boolean(
+    user.isSuperAdmin ||
+      user.bypassPermissions ||
+      user.isExecutive ||
+      user.roleDefinition?.isSuperAdmin ||
+      user.roleDefinition?.bypassPermissions ||
+      user.roleDefinition?.isExecutive ||
+      roleName === "ceo",
+  );
+}
 
 const INTERNAL_ASSET_CONFIG_KEYS = ["letter_signature_key", "letter_stamp_key"];
 const syncedCompanyPermissions = new Set<number>();
@@ -203,7 +288,18 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
   const [userRow, permissionRow] = await Promise.all([
     prisma.user.findUnique({
       where: { id: userId },
-      select: { companyId: true },
+      select: {
+        companyId: true,
+        role: true,
+        roleDefinition: {
+          select: {
+            name: true,
+            isExecutive: true,
+            isSuperAdmin: true,
+            bypassPermissions: true,
+          },
+        },
+      },
     }),
     prisma.permission.findUnique({
       where: { userId },
@@ -211,8 +307,7 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
     }),
   ]);
 
-  if (!userRow?.companyId || !permissionRow || !permissionRow.permissions)
-    return [];
+  if (!userRow?.companyId) return [];
   await ensureCompanyCanonicalPermissions(userRow.companyId);
 
   const configRows = await prisma.configuration.findMany({
@@ -223,12 +318,22 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
     select: { key: true },
   });
 
-  const map = parsePermissionMap(permissionRow.permissions);
+  const map = parsePermissionMap(permissionRow?.permissions);
   const validKeySet = new Set(configRows.map((c) => c.key));
 
-  return Object.keys(map).filter(
+  const keys = Object.keys(map).filter(
     (key) => validKeySet.has(key) && map[key] === true,
   );
+
+  if (
+    validKeySet.has("assign_general_tasks") &&
+    map.assign_general_tasks === undefined &&
+    resolveCanAssignGeneralTasks(userRow, map)
+  ) {
+    keys.push("assign_general_tasks");
+  }
+
+  return keys;
 }
 
 /**
@@ -343,8 +448,15 @@ export async function getTargetUserPermissions(
 
   const permissions: PermissionItem[] = await Promise.all(
     configs.map(async (config) => {
-      const isEnabled = targetBypass ? true : Boolean(map[config.key]);
-      const actorHasKey = await hasPermission(actor, config.key);
+      const isEnabled = targetBypass
+        ? true
+        : config.key === "assign_general_tasks"
+          ? resolveCanAssignGeneralTasks(targetUser, map)
+          : Boolean(map[config.key]);
+      const actorHasKey =
+        config.key === "assign_general_tasks"
+          ? resolveCanAssignGeneralTasks(actor)
+          : await hasPermission(actor, config.key);
       const canToggle =
         !targetBypass && actor.id !== targetUserId && actorHasKey;
       return {

@@ -12,6 +12,10 @@ import {
   buildTaskVisibilityWhere,
   canAccessPrivateTask,
 } from '../services/authorizationService.js';
+import {
+  resolveCanAssignGeneralTasks,
+  isExecutiveTaskAdmin,
+} from '../services/permissionService.js';
 import { createNotification } from '../services/notificationService.js';
 import { sendTaskAssignmentEmail } from '../services/emailService.js';
 import { requireTenantContext } from '../middleware/tenant.js';
@@ -126,14 +130,32 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     }
 
     const ctx = await getUserHierarchyContext(user.id);
-    const { projectId, phaseId, assigneeId, scope, state, priority, category, assignedToMe, fromDate, toDate, hasRiskFlag, search, sortBy, sortOrder } = req.query;
+    const {
+      projectId,
+      phaseId,
+      assigneeId,
+      scope,
+      state,
+      priority,
+      category,
+      assignedToMe,
+      dateField,
+      datePreset,
+      fromDate,
+      toDate,
+      hasRiskFlag,
+      search,
+      sortBy,
+      sortOrder,
+    } = req.query;
 
     const standaloneVisibilityOr = [
       { createdById: user.id },
       { assigneeId: user.id },
       ...(ctx.allSubordinateIds.length > 0 ? [{ assigneeId: { in: ctx.allSubordinateIds } }] : []),
     ];
-    const canSeeAllStandalone = ctx.isExecutive || ctx.bypassPermissions || ctx.roleRank <= 2;
+    const canSeeAllStandalone =
+      ctx.isExecutive || ctx.bypassPermissions || ctx.roleRank <= 2 || isExecutiveTaskAdmin(user);
 
     const where: any = { AND: [buildTaskVisibilityWhere(req.tenantId!, user.id)] };
     if (projectId) {
@@ -187,18 +209,58 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       where.assigneeId = String(assigneeId);
     }
 
-    if (fromDate || toDate) {
-      const createdAtFilter: any = {};
+    const parseDateBound = (raw: string, endOfDay: boolean): Date | null => {
+      const trimmed = raw.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        const d = new Date(`${trimmed}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+        return Number.isNaN(d.getTime()) ? null : d;
+      }
+      const d = new Date(trimmed);
+      return Number.isNaN(d.getTime()) ? null : d;
+    };
+
+    const getIstDateStr = (d: Date): string => {
+      const istMs = d.getTime() + 5.5 * 60 * 60 * 1000;
+      return new Date(istMs).toISOString().slice(0, 10);
+    };
+
+    const targetDateColumn = dateField === 'dueDate' ? 'plannedEnd' : 'createdAt';
+    const preset = typeof datePreset === 'string' ? datePreset : 'all';
+
+    if (preset === 'overdue') {
+      const todayIst = getIstDateStr(new Date());
+      const todayStart = parseDateBound(todayIst, false);
+      if (todayStart) {
+        where.plannedEnd = { lt: todayStart };
+        where.state = { not: 'Completed' };
+      }
+    } else if (preset === 'today' || preset === 'last_7_days' || preset === 'this_month') {
+      const now = new Date();
+      const todayIst = getIstDateStr(now);
+      let startStr = todayIst;
+      if (preset === 'last_7_days') {
+        const sevenDaysAgo = new Date(now.getTime() - 6 * 86400000);
+        startStr = getIstDateStr(sevenDaysAgo);
+      } else if (preset === 'this_month') {
+        startStr = `${todayIst.slice(0, 7)}-01`;
+      }
+      const gte = parseDateBound(startStr, false);
+      const lte = parseDateBound(todayIst, true);
+      if (gte && lte) {
+        where[targetDateColumn] = { gte, lte };
+      }
+    } else if (fromDate || toDate) {
+      const rangeFilter: any = {};
       if (typeof fromDate === 'string' && fromDate) {
-        const d = new Date(fromDate);
-        if (!isNaN(d.getTime())) createdAtFilter.gte = d;
+        const d = parseDateBound(fromDate, false);
+        if (d) rangeFilter.gte = d;
       }
       if (typeof toDate === 'string' && toDate) {
-        const d = new Date(toDate);
-        if (!isNaN(d.getTime())) createdAtFilter.lte = d;
+        const d = parseDateBound(toDate, true);
+        if (d) rangeFilter.lte = d;
       }
-      if (Object.keys(createdAtFilter).length > 0) {
-        where.createdAt = createdAtFilter;
+      if (Object.keys(rangeFilter).length > 0) {
+        where[targetDateColumn] = rangeFilter;
       }
     }
 
@@ -532,7 +594,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     const isPostBaseline = phase ? !!phase.project.baselineId : false;
     const canAssignOthers = phase
       ? canAssignProjectTasks(ctx, phase.project)
-      : ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2 || ctx.allSubordinateIds.length > 0;
+      : resolveCanAssignGeneralTasks(user);
 
     const rawIds =
       validation.data.assigneeIds && validation.data.assigneeIds.length > 0
@@ -542,13 +604,17 @@ router.post('/', async (req: AuthRequest, res: Response) => {
           : [];
     const dedupedIds = Array.from(new Set(rawIds.filter(Boolean)));
 
-    const isPrivate = Boolean(validation.data.isPrivate);
+    let effectiveIsPrivate = Boolean(validation.data.isPrivate);
     let targetAssigneeIds: string[];
-    if (isPrivate) {
+    if (effectiveIsPrivate && (phase || !dedupedIds.some((id) => id !== ctx.userId))) {
       targetAssigneeIds = [ctx.userId];
     } else if (!canAssignOthers) {
       if (dedupedIds.some((id) => id !== ctx.userId) || dedupedIds.length > 1) {
-        return res.status(403).json({ error: 'You can only create tasks assigned to yourself' });
+        return res.status(403).json({
+          error: phase
+            ? 'You can only create tasks assigned to yourself'
+            : 'You do not have permission to assign general tasks to other members',
+        });
       }
       targetAssigneeIds = [ctx.userId];
     } else {
@@ -556,6 +622,9 @@ router.post('/', async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ error: 'Please select at least one assignee for the task.' });
       }
       targetAssigneeIds = dedupedIds;
+      if (targetAssigneeIds.some((id) => id !== ctx.userId)) {
+        effectiveIsPrivate = false;
+      }
     }
 
     const frequency = normalizeTaskFrequency(validation.data.frequency);
@@ -659,7 +728,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
             dailyHours,
             dependsOn: validation.data.dependsOn || null,
             isBaselined: phase ? !isPostBaseline : false,
-            isPrivate,
+            isPrivate: effectiveIsPrivate,
             state: 'Not started',
           },
           include: {
@@ -678,7 +747,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
         });
         created.push(t);
 
-        if (phase && isPostBaseline && !isPrivate) {
+        if (phase && isPostBaseline && !effectiveIsPrivate) {
           await tx.changeLogEntry.create({
             data: {
               projectId: phase.projectId,
@@ -911,7 +980,9 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
     }
 
     // Authorization: User, subordinate's manager, project owner, or executive
-    if (!canUpdateTask(ctx, task)) {
+    const canUpdateThisTask =
+      canUpdateTask(ctx, task) || (!task.phaseId && isExecutiveTaskAdmin(user));
+    if (!canUpdateThisTask) {
       return res.status(403).json({
         error: 'Forbidden: You can only update tasks assigned to you, your subordinates, or on projects you manage.',
       });
@@ -1016,13 +1087,24 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
       (incomingAssigneeIds !== undefined && incomingAssigneeIds.length > 1);
 
     if (isChangingAssignees) {
+      const targetIds = incomingAssigneeIds && incomingAssigneeIds.length > 0
+        ? incomingAssigneeIds
+        : data.assigneeId
+          ? [data.assigneeId]
+          : [];
+      const assigningOthers = targetIds.some((id: string) => id !== user.id);
       const canReassign = task.phase?.project
         ? canAssignProjectTasks(ctx, task.phase.project)
-        : ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2 || ctx.allSubordinateIds.length > 0;
+        : !assigningOthers || resolveCanAssignGeneralTasks(user);
       if (!canReassign) {
         return res.status(403).json({
-          error: 'Forbidden: Only authorized managers or executives can reassign tasks.',
+          error: task.phase?.project
+            ? 'Forbidden: Only authorized managers or executives can reassign tasks.'
+            : 'You do not have permission to assign general tasks to other members',
         });
+      }
+      if (!task.phase?.project && assigningOthers) {
+        data.isPrivate = false;
       }
     }
 
@@ -1627,8 +1709,10 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ error: 'Task not found' });
     }
 
-    // Dynamic hierarchy check: only project owner or executive
-    if (!canDeleteTask(ctx, task)) {
+    // Dynamic hierarchy check: only project owner, creator, or executive
+    const canDeleteThisTask =
+      canDeleteTask(ctx, task) || (!task.phaseId && isExecutiveTaskAdmin(user));
+    if (!canDeleteThisTask) {
       return res.status(403).json({
         error: 'Forbidden: Only the Project Owner or Executive leadership can delete tasks.',
       });
