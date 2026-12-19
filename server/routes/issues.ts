@@ -1763,4 +1763,56 @@ router.post(
   }
 );
 
+// POST /api/issues/:id/comments - Add a markdown comment to an issue's activity & discussion stream
+router.post('/:id/comments', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const companyId = req.tenantId!;
+    const rawBody = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+
+    if (!rawBody || rawBody.length > 2000) {
+      return res.status(400).json({ error: 'Comment must be between 1 and 2000 characters.' });
+    }
+
+    const issue = await prisma.issue.findFirst({
+      where: { id: req.params.id, companyId },
+      include: { project: { select: { id: true, ownerId: true } } },
+    });
+    if (!issue) {
+      return res.status(404).json({ error: 'Issue not found' });
+    }
+
+    const ctx = await getUserHierarchyContext(user.id);
+    if (!ctx.isExecutive && !ctx.bypassPermissions) {
+      const isOwner = issue.project.ownerId === user.id;
+      const isMember = await prisma.projectMembership.findUnique({
+        where: { projectId_userId: { projectId: issue.projectId, userId: user.id } },
+      });
+      const isRaiser = issue.raisedBy === user.id;
+      const isAssignee = issue.assigneeId === user.id;
+      if (!isOwner && !isMember && !isRaiser && !isAssignee) {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to comment on this issue.' });
+      }
+    }
+
+    const created = await prisma.issueActivityLog.create({
+      data: {
+        companyId,
+        issueId: issue.id,
+        actorId: user.id,
+        action: 'COMMENT',
+        summary: rawBody,
+      },
+      include: {
+        actor: { select: { id: true, name: true, email: true, avatarUrl: true } },
+      },
+    });
+
+    return res.status(201).json(created);
+  } catch (error: any) {
+    console.error('Failed to post issue comment:', error);
+    return res.status(500).json({ error: safeIssueErrorMessage(error, 'Failed to post comment') });
+  }
+});
+
 export default router;

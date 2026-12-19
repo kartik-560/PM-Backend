@@ -171,7 +171,7 @@ export const IssueUpdateSchema = z.object({
   severity: z.enum(['Minor', 'Major', 'Critical']).optional(),
   detail: z.string().trim().min(1).optional(),
   stepsToReproduce: z.string().trim().min(1).optional(),
-  state: z.enum(['Open', 'In progress', 'Closed']).optional(),
+  state: z.enum(['Open', 'In progress', 'Pending Verification', 'Closed']).optional(),
   reopenComment: z.string().trim().optional(),
   subProjectId: nullableTrimmedId,
   assigneeId: nullableTrimmedId,

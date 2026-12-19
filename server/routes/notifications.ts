@@ -119,6 +119,41 @@ router.post('/read-all', requireAuth, async (req: AuthRequest, res: Response) =>
   }
 });
 
+// POST /api/notifications/bulk-delete - Delete multiple selected notifications for current user
+router.post('/bulk-delete', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const rawIds = req.body?.ids;
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return res.status(400).json({ error: 'ids array is required' });
+    }
+    const ids = Array.from(
+      new Set(rawIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+    ).slice(0, 100);
+
+    if (ids.length === 0) {
+      return res.status(400).json({ error: 'No valid notification IDs provided' });
+    }
+
+    const result = await prisma.notification.deleteMany({
+      where: {
+        id: { in: ids },
+        companyId: req.tenantId!,
+        userId,
+      },
+    });
+
+    const unreadCount = await prisma.notification.count({
+      where: { companyId: req.tenantId!, userId, isRead: false },
+    });
+
+    res.json({ success: true, deletedCount: result.count, unreadCount });
+  } catch (error) {
+    console.error('Failed to bulk delete notifications:', error);
+    res.status(500).json({ error: 'Failed to delete selected notifications' });
+  }
+});
+
 // DELETE /api/notifications/:id
 router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
