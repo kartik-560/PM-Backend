@@ -2,7 +2,7 @@ import ExcelJS from 'exceljs';
 import { Readable } from 'stream';
 import { prisma } from '../../lib/prisma.js';
 import { isValidEmail, isValidPhone, normalizeEmail } from '../auth.js';
-import { canManageTargetRank, isUnrestrictedUser } from '../services/permissionService.js';
+import { hasPermission, isUnrestrictedUser } from '../services/permissionService.js';
 
 export const MAX_BULK_IMPORT_ROWS = 200;
 export const MAX_BULK_IMPORT_FILE_BYTES = 2 * 1024 * 1024;
@@ -278,6 +278,12 @@ export async function parseAndValidateBulkUsers(
   const seenEmails = new Map<string, number>();
   const seenPhones = new Map<string, number>();
 
+  const allowSameRank =
+    isUnrestrictedUser(actor) ||
+    actor.isSuperAdmin ||
+    actor.roleRank <= 1 ||
+    (await hasPermission(actor, 'add_same_rank_user'));
+
   const validatedRows: ValidatedBulkUserRow[] = parsedRows.map((row) => {
     const errors: string[] = [];
 
@@ -338,7 +344,11 @@ export async function parseAndValidateBulkUsers(
     if (!targetRole) {
       errors.push('Selected role is invalid or inactive.');
     } else if (
-      !canManageTargetRank(actor, targetRole.rank) ||
+      !(isUnrestrictedUser(actor) || actor.isSuperAdmin || actor.roleRank <= 1
+        ? targetRole.rank >= actor.roleRank
+        : allowSameRank
+          ? targetRole.rank >= actor.roleRank
+          : targetRole.rank > actor.roleRank) ||
       (!isUnrestrictedUser(actor) && targetRole.bypassPermissions)
     ) {
       errors.push('Cannot assign a role at or above your hierarchy level.');

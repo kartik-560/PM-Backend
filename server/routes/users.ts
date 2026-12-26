@@ -17,6 +17,9 @@ import {
 } from '../auth.js';
 import {
   canManageTargetRank,
+  canAddTargetRank,
+  canAccessUserManagement,
+  hasPermission,
   isUnrestrictedUser,
   getTargetUserPermissions,
   addUserToAllExistingProjects,
@@ -103,8 +106,9 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const user = req.user!;
     const ctx = await getUserHierarchyContext(user.id);
+    const hasMgmtAccess = await canAccessUserManagement(user);
 
-    if (!ctx.isExecutive && ctx.roleRank > 2) {
+    if (!ctx.isExecutive && ctx.roleRank > 2 && !hasMgmtAccess) {
       return res.status(403).json({ error: 'Forbidden: Insufficient privileges to view user summary metrics.' });
     }
 
@@ -125,12 +129,20 @@ router.get('/summary', requireAuth, async (req: AuthRequest, res: Response) => {
       }),
     ]);
 
+    const maxSeats = companyRecord?.maxUsers ?? null;
+    const seatCapacity = {
+      used: totalUsers,
+      max: maxSeats,
+      remaining: maxSeats !== null ? Math.max(0, maxSeats - totalUsers) : null,
+    };
+
     res.json({
       totalUsers,
       activeUsers,
       pendingUsers,
       deletedUsers,
-      maxUsers: companyRecord?.maxUsers ?? null,
+      maxUsers: maxSeats,
+      seatCapacity,
       departmentCounts: departmentGroups.map((d) => ({
         department: d.department || 'Unassigned',
         count: d._count.id,
@@ -293,6 +305,7 @@ router.get('/management', requireAuth, requirePermission('add_user'), async (req
     } = req.query;
 
     const callerRank = req.user!.roleRank;
+    const allowSameRank = await hasPermission(req.user!, 'add_same_rank_user');
     const hierarchyFilter = isUnrestrictedUser(req.user)
       ? {
           OR: [
@@ -302,7 +315,7 @@ router.get('/management', requireAuth, requirePermission('add_user'), async (req
         }
       : {
           roleDefinition: {
-            rank: { gt: callerRank },
+            rank: allowSameRank ? { gte: callerRank } : { gt: callerRank },
             bypassPermissions: false,
           },
         };
@@ -509,9 +522,10 @@ router.post('/pre-register', requireAuth, requirePermission('add_user'), async (
       return res.status(400).json({ error: 'Selected role is invalid or inactive.' });
     }
 
-    // Enforce hierarchy rank check
+    // Enforce hierarchy rank check (respects add_same_rank_user for add-only pre-registration)
+    const allowedToAdd = await canAddTargetRank(req.user!, targetRole.rank);
     if (
-      !canManageTargetRank(req.user!, targetRole.rank) ||
+      !allowedToAdd ||
       (!isUnrestrictedUser(req.user) && targetRole.bypassPermissions)
     ) {
       return res.status(403).json({ error: 'Cannot assign a role at or above your hierarchy level' });

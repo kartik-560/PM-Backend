@@ -82,6 +82,12 @@ export const CANONICAL_PERMISSIONS = [
     description:
       "Allows creating and assigning standalone general tasks to any company member. Enabled by default for CEO & CTO.",
   },
+  {
+    key: "add_same_rank_user",
+    name: "Add Same-Rank Users",
+    description:
+      "Allows pre-registering and bulk-importing new users at your own role rank (add-only; cannot edit, delete, change roles, or modify permissions of same-rank users).",
+  },
 ] as const;
 
 export function resolveCanAssignGeneralTasks(
@@ -294,6 +300,7 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
         roleDefinition: {
           select: {
             name: true,
+            rank: true,
             isExecutive: true,
             isSuperAdmin: true,
             bypassPermissions: true,
@@ -333,6 +340,19 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
     keys.push("assign_general_tasks");
   }
 
+  if (
+    validKeySet.has("add_same_rank_user") &&
+    map.add_same_rank_user === undefined &&
+    Boolean(
+      userRow.roleDefinition?.isSuperAdmin ||
+        userRow.roleDefinition?.bypassPermissions ||
+        (typeof userRow.roleDefinition?.rank === "number" &&
+          userRow.roleDefinition.rank <= 1),
+    )
+  ) {
+    keys.push("add_same_rank_user");
+  }
+
   return keys;
 }
 
@@ -341,7 +361,9 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
  */
 export async function hasPermission(user: any, key: string): Promise<boolean> {
   if (!user) return false;
-  if (isUnrestrictedUser(user)) return true;
+  if (isUnrestrictedUser(user) || user.isSuperAdmin || user.roleRank <= 1) {
+    return true;
+  }
   if (Array.isArray(user.permissions)) {
     return user.permissions.includes(key);
   }
@@ -350,6 +372,43 @@ export async function hasPermission(user: any, key: string): Promise<boolean> {
     return keys.includes(key);
   }
   return false;
+}
+
+/**
+ * Evaluates whether an actor can add (pre-register / bulk-import) a user at targetRank.
+ * Respects `add_same_rank_user` (add-only) without granting edit/delete/permission access.
+ */
+export async function canAddTargetRank(
+  actor: any,
+  targetRank: number,
+): Promise<boolean> {
+  if (!actor) return false;
+  if (isUnrestrictedUser(actor) || actor.isSuperAdmin || actor.roleRank <= 1) {
+    return true;
+  }
+  const hasSameRank = await hasPermission(actor, "add_same_rank_user");
+  if (hasSameRank) {
+    return targetRank >= actor.roleRank;
+  }
+  return targetRank > actor.roleRank;
+}
+
+/**
+ * Single consistent delegation check:
+ * Actor can grant/revoke permission key `key` if they are unrestricted/rank 1 OR hold `key`.
+ */
+export async function canDelegatePermissionKey(
+  actor: any,
+  key: string,
+): Promise<boolean> {
+  if (!actor) return false;
+  if (isUnrestrictedUser(actor) || actor.isSuperAdmin || actor.roleRank <= 1) {
+    return true;
+  }
+  if (key === "assign_general_tasks") {
+    return resolveCanAssignGeneralTasks(actor);
+  }
+  return hasPermission(actor, key);
 }
 
 /**
@@ -452,11 +511,12 @@ export async function getTargetUserPermissions(
         ? true
         : config.key === "assign_general_tasks"
           ? resolveCanAssignGeneralTasks(targetUser, map)
-          : Boolean(map[config.key]);
-      const actorHasKey =
-        config.key === "assign_general_tasks"
-          ? resolveCanAssignGeneralTasks(actor)
-          : await hasPermission(actor, config.key);
+          : config.key === "add_same_rank_user"
+            ? typeof map.add_same_rank_user === "boolean"
+              ? map.add_same_rank_user
+              : targetRank <= 1
+            : Boolean(map[config.key]);
+      const actorHasKey = await canDelegatePermissionKey(actor, config.key);
       const canToggle =
         !targetBypass && actor.id !== targetUserId && actorHasKey;
       return {
@@ -553,9 +613,9 @@ export async function updateUserPermissions(
   }
 
   // Anti-escalation check: Actor must possess every permission they attempt to grant or revoke
-  if (!isUnrestrictedUser(actor)) {
+  if (!isUnrestrictedUser(actor) && !actor.isSuperAdmin && actor.roleRank > 1) {
     for (const update of rawUpdates) {
-      const actorHasKey = await hasPermission(actor, update.key);
+      const actorHasKey = await canDelegatePermissionKey(actor, update.key);
       if (!actorHasKey) {
         throw new PermissionServiceError(
           403,
