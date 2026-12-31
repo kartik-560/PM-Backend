@@ -226,7 +226,6 @@ model ProjectMembership {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([projectId, userId])
-  @@index([projectId])
   @@index([userId])
 }
 
@@ -298,7 +297,6 @@ model Task {
   createdBy      User?          @relation("TaskCreator", fields: [createdById], references: [id], onDelete: SetNull)
   phase          Phase?         @relation(fields: [phaseId], references: [id], onDelete: Cascade)
 
-  @@index([companyId])
   @@index([companyId, phaseId])
   @@index([companyId, assigneeId])
   @@index([companyId, isPrivate, createdById])
@@ -306,7 +304,6 @@ model Task {
   @@index([phaseId])
   @@index([assigneeId])
   @@index([createdById])
-  @@index([state])
 }
 
 model QualityCheck {
@@ -391,7 +388,6 @@ model Issue {
   attachments       IssueAttachment[]
   activityLogs      IssueActivityLog[]
 
-  @@index([companyId])
   @@index([companyId, state])
   @@index([companyId, assigneeId])
   @@index([projectId])
@@ -399,7 +395,6 @@ model Issue {
   @@index([ownerId])
   @@index([assigneeId])
   @@index([taskId])
-  @@index([state])
 }
 
 model IssueAttachment {
@@ -449,10 +444,8 @@ model Allocation {
   user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, projectId, weekStartDate])
-  @@index([companyId])
   @@index([companyId, weekStartDate])
   @@index([projectId])
-  @@index([userId])
 }
 
 model Notification {
@@ -529,7 +522,6 @@ model ChatConversation {
   readStates ChatReadState[]
 
   @@unique([projectId, type, user1Id, user2Id])
-  @@index([projectId, type])
   @@index([user1Id])
   @@index([user2Id])
 }
@@ -612,7 +604,6 @@ model Document {
   versions       DocumentVersion[]
 
   @@index([companyId])
-  @@index([projectId])
   @@index([projectId, folder])
   @@index([uploadedBy])
 }
@@ -653,7 +644,6 @@ model Reminder {
   company      Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
   user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([companyId])
   @@index([companyId, userId])
   @@index([userId, reminderDate])
   @@index([triggeredAt, remindAt])
@@ -788,6 +778,5 @@ model CallParticipant {
 
   @@unique([callId, userId])
   @@index([companyId, userId, deletedAt, invitedAt(sort: Desc)])
-  @@index([callId])
   @@index([userId])
 }
