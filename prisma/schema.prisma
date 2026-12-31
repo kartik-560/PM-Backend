@@ -71,8 +71,6 @@ model User {
   deletedBy                 User?               @relation("UserDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull)
   deletedUsers              User[]              @relation("UserDeletedBy")
   allocations               Allocation[]
-  approvalRequestsApproving ApprovalRequest[]   @relation("ApprovalApprover")
-  approvalRequestsRequested ApprovalRequest[]   @relation("ApprovalRequester")
   chatMessages              ChatMessage[]       @relation("ChatAuthor")
   chatReadStates            ChatReadState[]
   conversationsAsUser1      ChatConversation[]  @relation("ConversationUser1")
@@ -175,20 +173,16 @@ model Project {
   contingency      Float               @default(0)
   spendToDate      Float               @default(0)
   statusOverride   String?
-  baselineId       String?
   logoUrl          String?
   createdAt        DateTime            @default(now())
   updatedAt        DateTime            @updatedAt
   allocations      Allocation[]
-  approvalRequests ApprovalRequest[]
-  baselines        Baseline[]
   changeLogs       ChangeLogEntry[]
   chatMessages     ChatMessage[]
   chatReadStates   ChatReadState[]
   chatConversations ChatConversation[]
   documents        Document[]
   issues           Issue[]
-  milestones       Milestone[]
   phases           Phase[]
   company          Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
   owner            User                @relation("ProjectOwner", fields: [ownerId], references: [id])
@@ -227,21 +221,6 @@ model ProjectMembership {
 
   @@unique([projectId, userId])
   @@index([userId])
-}
-
-model Baseline {
-  id           String   @id @default(cuid())
-  projectId    String
-  name         String
-  version      Int      @default(1)
-  approvedBy   String
-  approvedAt   DateTime @default(now())
-  dataSnapshot String
-  createdAt    DateTime @default(now())
-  project      Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
-
-  @@unique([projectId, version])
-  @@index([projectId])
 }
 
 model Phase {
@@ -283,7 +262,6 @@ model Task {
   completedDates String[]       @default([])
   state          String         @default("Not started")
   dependsOn      String?
-  isBaselined    Boolean        @default(false)
   isPrivate      Boolean        @default(false)
   hasRiskFlag    Boolean        @default(false)
   riskFlagReason String?
@@ -319,22 +297,6 @@ model QualityCheck {
 
   @@index([taskId])
   @@index([checkedBy])
-}
-
-model Milestone {
-  id           String    @id @default(cuid())
-  projectId    String
-  title        String
-  baselineDate DateTime
-  forecastDate DateTime
-  actualDate   DateTime?
-  isBaselined  Boolean   @default(true)
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
-  project      Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
-
-  @@index([projectId])
-  @@index([forecastDate])
 }
 
 model Risk {
@@ -559,31 +521,6 @@ model ChatReadState {
   @@index([userId])
   @@index([projectId])
   @@index([conversationId])
-}
-
-model ApprovalRequest {
-  id                String    @id @default(cuid())
-  projectId         String
-  type              String
-  summary           String
-  detail            String
-  impact            String
-  requestedBy       String
-  requestedAt       DateTime  @default(now())
-  approverId        String
-  state             String    @default("Pending")
-  decidedAt         DateTime?
-  decisionNote      String?
-  payload           String
-  version           Int       @default(1)
-  previousRequestId String?
-  approver          User      @relation("ApprovalApprover", fields: [approverId], references: [id])
-  project           Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  requester         User      @relation("ApprovalRequester", fields: [requestedBy], references: [id], onDelete: Cascade)
-
-  @@index([projectId, state])
-  @@index([approverId])
-  @@index([requestedBy])
 }
 
 model Document {

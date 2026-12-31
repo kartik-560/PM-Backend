@@ -15,8 +15,7 @@ export type NotificationType =
   | 'issue_assignment'
   | 'project_ownership_transfer'
   | 'high_risk'
-  | 'budget_warning'
-  | 'milestone_movement';
+  | 'budget_warning';
 
 export interface CreateNotificationParams {
   companyId?: number;

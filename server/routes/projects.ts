@@ -68,12 +68,6 @@ export async function enrichProject(project: any) {
     statusOverride: project.statusOverride,
   });
 
-  // Next upcoming milestone
-  const now = new Date();
-  const nextMilestone = (project.milestones || [])
-    .filter((m: any) => !m.actualDate && new Date(m.forecastDate) >= now)
-    .sort((a: any, b: any) => new Date(a.forecastDate).getTime() - new Date(b.forecastDate).getTime())[0];
-
   const totalTasks = tasks.length;
   const completedTasks = tasks.filter((t: any) => t.state === 'Completed').length;
   const activeTasks = totalTasks - completedTasks;
@@ -88,10 +82,6 @@ export async function enrichProject(project: any) {
     (i: any) => (i.severity === 'Critical' || i.severity === 'Major') && i.state !== 'Closed'
   ).length;
   const openRisks = (project.risks || []).filter((r: any) => !r.closedAt).length;
-  const overdueMilestones = (project.milestones || []).filter(
-    (m: any) => !m.actualDate && m.forecastDate && new Date(m.forecastDate) < todayStart
-  ).length;
-  const pendingApprovals = Array.isArray(project.approvalRequests) ? project.approvalRequests.length : 0;
 
   return {
     ...project,
@@ -104,7 +94,6 @@ export async function enrichProject(project: any) {
       hasHighRiskOpen,
       totalTasks,
       completedTasks,
-      nextMilestone: nextMilestone || null,
       summary: {
         total: totalTasks,
         done: completedTasks,
@@ -114,8 +103,6 @@ export async function enrichProject(project: any) {
         openIssues,
         criticalIssues,
         openRisks,
-        overdueMilestones,
-        pendingApprovals,
       },
     },
   };
@@ -262,17 +249,6 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
         risks: {
           where: { severity: 'High', closedAt: null },
           select: { id: true, severity: true, closedAt: true },
-          take: 1,
-        },
-        milestones: {
-          where: { actualDate: null, forecastDate: { gte: now } },
-          select: {
-            id: true,
-            title: true,
-            forecastDate: true,
-            actualDate: true,
-          },
-          orderBy: { forecastDate: 'asc' },
           take: 1,
         },
       },
@@ -441,7 +417,6 @@ router.post('/', requireAuth, requirePermission('add_project'), async (req: Auth
         owner: { select: { id: true, name: true, email: true, role: true, avatarUrl: true } },
         memberships: { include: { user: true } },
         phases: { include: { tasks: true } },
-        milestones: true,
         issues: true,
         risks: true,
         subProjects: { orderBy: { createdAt: 'asc' } },
@@ -639,9 +614,6 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
             },
           },
         },
-        milestones: {
-          orderBy: { forecastDate: 'asc' },
-        },
         issues: {
           include: {
             owner: { select: { id: true, name: true } },
@@ -677,10 +649,6 @@ router.get('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
           },
           orderBy: { createdAt: 'desc' },
           take: 20,
-        },
-        approvalRequests: {
-          where: { state: 'Pending' },
-          select: { id: true },
         },
       },
     });
@@ -994,7 +962,6 @@ router.patch('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
             },
           },
         },
-        milestones: true,
         issues: true,
         risks: true,
         subProjects: { orderBy: { createdAt: 'asc' } },

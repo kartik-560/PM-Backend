@@ -81,7 +81,6 @@ const taskListSelect = {
   completedDates: true,
   state: true,
   dependsOn: true,
-  isBaselined: true,
   isPrivate: true,
   hasRiskFlag: true,
   riskFlagReason: true,
@@ -472,7 +471,6 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
         actualHours: true,
         state: true,
         dependsOn: true,
-        isBaselined: true,
         isPrivate: true,
         hasRiskFlag: true,
         riskFlagReason: true,
@@ -591,7 +589,6 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const isPostBaseline = phase ? !!phase.project.baselineId : false;
     const canAssignOthers = phase
       ? canAssignProjectTasks(ctx, phase.project)
       : resolveCanAssignGeneralTasks(user);
@@ -727,7 +724,6 @@ router.post('/', async (req: AuthRequest, res: Response) => {
             frequency,
             dailyHours,
             dependsOn: validation.data.dependsOn || null,
-            isBaselined: phase ? !isPostBaseline : false,
             isPrivate: effectiveIsPrivate,
             state: 'Not started',
           },
@@ -746,25 +742,6 @@ router.post('/', async (req: AuthRequest, res: Response) => {
           },
         });
         created.push(t);
-
-        if (phase && isPostBaseline && !effectiveIsPrivate) {
-          await tx.changeLogEntry.create({
-            data: {
-              projectId: phase.projectId,
-              what: `Task Added Post-Baseline: ${t.title}`,
-              fromValue: 'None',
-              toValue: `Planned: ${t.plannedHours} hrs`,
-              actorId: user.id,
-              sourceType: 'TASK_POST_BASELINE',
-              sourceId: t.id,
-              entityType: 'TASK',
-              entityId: t.id,
-              action: 'CREATE_POST_BASELINE',
-              details: `Task "${t.title}" added to phase "${phase.name}" after project baseline.`,
-              changedBy: user.name,
-            },
-          });
-        }
       }
 
       if (phase) {
@@ -1201,7 +1178,6 @@ router.patch('/:id', async (req: AuthRequest, res: Response) => {
             frequency: updatedTask.frequency,
             dailyHours: updatedTask.dailyHours,
             dependsOn: updatedTask.dependsOn,
-            isBaselined: updatedTask.isBaselined,
             state: updatedTask.state,
           },
           include: {
@@ -1729,9 +1705,8 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
       where: { taskId: task.id },
     });
 
-    // If project is baselined or task was baselined, record in Change Log (never for private tasks)
-    const isProjectBaselined = !!task.phase?.project?.baselineId;
-    if (task.phase && (isProjectBaselined || task.isBaselined) && !task.isPrivate) {
+    // Record deletion in Change Log (never for private tasks)
+    if (task.phase && !task.isPrivate) {
       await prisma.changeLogEntry.create({
         data: {
           projectId: task.phase.projectId,
@@ -1804,7 +1779,6 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
       });
     }
 
-    const isPostBaseline = !!phase.project.baselineId;
     const canAssignOthers = canAssignProjectTasks(ctx, phase.project);
 
     // Collect all referenced assignee IDs across all rows for batch validation
@@ -2050,7 +2024,6 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
               frequency: row.frequency,
               dailyHours: row.dailyHours,
               dependsOn: row.dependsOn,
-              isBaselined: !isPostBaseline,
               isPrivate: row.isPrivate,
               state: 'Not started',
             },
@@ -2060,25 +2033,6 @@ export async function handleBulkCreatePhaseTasks(req: AuthRequest, res: Response
             },
           });
           created.push(t);
-
-          if (isPostBaseline && !row.isPrivate) {
-            await tx.changeLogEntry.create({
-              data: {
-                projectId: phase.projectId,
-                what: `Task Added Post-Baseline: ${t.title}`,
-                fromValue: 'None',
-                toValue: `Planned: ${t.plannedHours} hrs`,
-                actorId: user.id,
-                sourceType: 'TASK_POST_BASELINE',
-                sourceId: t.id,
-                entityType: 'TASK',
-                entityId: t.id,
-                action: 'CREATE_POST_BASELINE',
-                details: `Task "${t.title}" added to phase "${phase.name}" after project baseline.`,
-                changedBy: user.name,
-              },
-            });
-          }
         }
       }
 

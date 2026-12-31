@@ -2,12 +2,10 @@
  * Calculations module for Fern & Foley — Projects
  * Enforces business rules for:
  * 1. Task progress weighting
- * 2. Baselined plan percentage (linear interpolation)
+ * 2. Plan percentage (linear interpolation)
  * 3. Exact project status calculation
  * 4. Workload calculation based on 37-hour work week reference
  */
-
-import { formatCurrency } from './currency.js';
 
 export interface TaskWeightItem {
   state: string;
@@ -163,122 +161,6 @@ export function calculateWorkload(allocatedHours: number, referenceHours: number
   }
 
   return { percentage, status, statusLabel };
-}
-
-/**
- * Milestone slippage calculation:
- * forecast date - baseline date, rounded UPWARD to whole weeks.
- * If forecast is on or before baseline, slippage is 0 weeks.
- */
-export function calculateMilestoneSlippage(
-  baselineDate: Date | string,
-  forecastDate: Date | string
-): {
-  days: number;
-  weeks: number;
-  isSlipped: boolean;
-} {
-  const bDate = new Date(baselineDate).getTime();
-  const fDate = new Date(forecastDate).getTime();
-  const diffDays = Math.round((fDate - bDate) / (1000 * 60 * 60 * 24));
-
-  if (diffDays <= 0) {
-    return { days: diffDays, weeks: 0, isSlipped: false };
-  }
-
-  // Round upward to whole weeks: 1 day = 1 week; 8 days = 2 weeks
-  const weeks = Math.ceil(diffDays / 7);
-  return { days: diffDays, weeks, isSlipped: true };
-}
-
-export type ApprovalType = 'Budget' | 'Timeline' | 'Scope';
-
-export interface ApprovalRoutingInput {
-  type: ApprovalType;
-  requestedAmount?: number;
-  projectContingency?: number;
-  movesBaselinedMilestone?: boolean;
-  requesterId: string;
-  requesterRole: 'Employee' | 'ProjectOwner' | 'CEO';
-  projectOwnerId: string;
-  ceoId: string;
-  sponsorName?: string;
-}
-
-/**
- * Server-authoritative Approval Routing Logic:
- * 1. Budget within project contingency: Project Owner
- *    - If requester is the Project Owner: escalate one level to CEO.
- * 2. Budget beyond contingency OR any increase over ₹50,000: CEO
- * 3. Timeline change moving a baselined milestone: Client / CEO
- * 4. Scope change OR cross-project resourcing: CEO
- * 5. Self-approval prevention: Nobody can approve their own request.
- */
-export function determineApprovalRoute(input: ApprovalRoutingInput): {
-  requiredRole: 'ProjectOwner' | 'CEO';
-  designatedApproverId: string;
-  escalationReason: string | null;
-} {
-  const {
-    type,
-    requestedAmount = 0,
-    projectContingency = 0,
-    movesBaselinedMilestone = false,
-    requesterId,
-    projectOwnerId,
-    ceoId,
-  } = input;
-
-  let targetRole: 'ProjectOwner' | 'CEO' = 'ProjectOwner';
-  let designatedId = projectOwnerId;
-  let escalation: string | null = null;
-
-  if (type === 'Scope') {
-    targetRole = 'CEO';
-    designatedId = ceoId;
-    escalation = 'Scope changes require executive sign-off from CEO.';
-  } else if (type === 'Timeline') {
-    if (movesBaselinedMilestone) {
-      targetRole = 'CEO';
-      designatedId = ceoId;
-      escalation = 'Timeline change shifts a baselined milestone (Client/CEO approval required).';
-    } else {
-      targetRole = 'ProjectOwner';
-      designatedId = projectOwnerId;
-    }
-  } else if (type === 'Budget') {
-    const isOver50k = requestedAmount > 50000;
-    const exceedsContingency = requestedAmount > projectContingency;
-
-    if (isOver50k || exceedsContingency) {
-      targetRole = 'CEO';
-      designatedId = ceoId;
-      escalation = isOver50k
-        ? `Budget change exceeds ${formatCurrency(50000, { maximumFractionDigits: 0, minimumFractionDigits: 0 })} threshold (CEO approval required).`
-        : 'Budget change exceeds project contingency (CEO approval required).';
-    } else {
-      targetRole = 'ProjectOwner';
-      designatedId = projectOwnerId;
-    }
-  }
-
-  // SELF-APPROVAL PREVENTION RULE:
-  // "Nobody can approve their own request. If the only eligible approver is the requester: escalate one level."
-  if (designatedId === requesterId) {
-    if (targetRole === 'ProjectOwner') {
-      targetRole = 'CEO';
-      designatedId = ceoId;
-      escalation = escalation
-        ? `${escalation} Escalate to CEO: Project Owner cannot self-approve.`
-        : 'Escalated to CEO: requester cannot self-approve their own request.';
-    }
-  }
-
-  return {
-    requiredRole: targetRole,
-    designatedApproverId: designatedId,
-    escalationReason: escalation,
-  };
 }
 
 /**

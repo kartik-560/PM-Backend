@@ -260,18 +260,6 @@ export function canTransferProjectOwnership(ctx: UserHierarchyContext): boolean 
 }
 
 /**
- * Checks whether user can manage (create, update, delete) milestones for a project.
- * Granted to executives, rank <= 2 (e.g. CTO), bypass callers, or the actual project owner.
- */
-export function canManageMilestones(
-  ctx: UserHierarchyContext,
-  project: { ownerId: string }
-): boolean {
-  if (ctx.bypassPermissions || ctx.isExecutive || ctx.roleRank <= 2) return true;
-  return project.ownerId === ctx.userId;
-}
-
-/**
  * Checks whether user can assign project tasks to other users.
  * Granted to bypassPermissions (e.g. CEO), autoAddToProjects (e.g. CTO), or the project owner.
  */

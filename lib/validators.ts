@@ -205,14 +205,6 @@ export const RiskUpdateSchema = z.object({
   closed: z.boolean().optional(),
 });
 
-export const MilestoneCreateSchema = z
-  .object({
-    projectId: z.string().min(1, 'Project is required'),
-    title: z.string().trim().min(1, 'Title is required').max(120),
-    baselineDate: z.string().or(z.date()),
-    forecastDate: z.string().or(z.date()),
-  });
-
 const DATA_URI_IMAGE_REGEX = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
 
 export const logoUrlSchema = z
@@ -361,17 +353,6 @@ export const ProjectCharterUpdateSchema = z
 
 export const ProjectTransferOwnershipSchema = z.object({
   newOwnerId: z.string().trim().min(1, 'newOwnerId is required'),
-});
-
-export const ApprovalRequestCreateSchema = z.object({
-  projectId: z.string().min(1, 'Project is required'),
-  type: z.enum(['Budget', 'Timeline', 'Scope']),
-  summary: z.string().trim().min(1, 'Summary is required').max(150),
-  detail: z.string().trim().min(1, 'Detail is required'),
-  impact: z.string().trim().optional(),
-  requestedAmount: z.coerce.number().min(0).optional().default(0),
-  movesBaselinedMilestone: z.boolean().optional().default(false),
-  payload: z.any().optional(),
 });
 
 export const StatusOverrideSchema = z.object({

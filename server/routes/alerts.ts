@@ -74,7 +74,6 @@ router.get('/', async (req: AuthRequest, res: Response) => {
         projects,
         visibleWorkloadUserIds,
         generalVisibleTasks,
-        pendingApprovalRequests,
       ] = await Promise.all([
         // 1. Direct Notifications for user
         prisma.notification.findMany({
@@ -184,14 +183,6 @@ router.get('/', async (req: AuthRequest, res: Response) => {
                 lastReviewedAt: true,
               },
             },
-            milestones: {
-              where: { actualDate: null },
-              select: {
-                id: true,
-                title: true,
-                forecastDate: true,
-              },
-            },
           },
           orderBy: { name: 'asc' },
         }),
@@ -225,23 +216,6 @@ router.get('/', async (req: AuthRequest, res: Response) => {
               },
             },
           },
-        }),
-        // 6. Pending approval requests across visible projects
-        prisma.approvalRequest.findMany({
-          where: {
-            state: 'Pending',
-            projectId: { in: visibleProjectIds },
-          },
-          select: {
-            id: true,
-            summary: true,
-            type: true,
-            projectId: true,
-            requestedAt: true,
-            project: { select: { name: true } },
-          },
-          orderBy: { requestedAt: 'desc' },
-          take: 25,
         }),
       ]);
 
@@ -388,21 +362,6 @@ router.get('/', async (req: AuthRequest, res: Response) => {
           linkUrl: check.task.phase?.project
             ? `/projects/${check.task.phase.project.id}?tab=tasks&task=${check.task.id}`
             : '/general-tasks',
-        });
-      }
-
-      // Pending approval requests
-      for (const reqItem of pendingApprovalRequests) {
-        alertItems.push({
-          id: `approval-${reqItem.id}`,
-          category: 'APPROVAL',
-          title: `Pending Approval: ${reqItem.summary}`,
-          subtitle: `${reqItem.type} approval awaiting decision`,
-          projectId: reqItem.projectId,
-          projectName: reqItem.project?.name || 'Project',
-          severity: 'High',
-          timestamp: reqItem.requestedAt,
-          linkUrl: `/projects/${reqItem.projectId}?tab=approvals`,
         });
       }
 
@@ -792,18 +751,6 @@ router.get('/', async (req: AuthRequest, res: Response) => {
         projectName: t.projectName,
         priority: t.priority,
       })),
-      ...myProjectEntities.flatMap((p) =>
-        (p.milestones || []).map((m) => ({
-          id: `ms-${m.id}`,
-          kind: 'milestone' as const,
-          title: m.title,
-          dueDate: m.forecastDate,
-          isOverdue: Boolean(m.forecastDate && new Date(m.forecastDate) < todayStart),
-          projectId: p.id,
-          projectName: p.name,
-          priority: 'Normal',
-        }))
-      ),
     ]
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .slice(0, 6);
@@ -834,14 +781,13 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     };
 
     const leadershipHealth = {
-      pendingApprovalsCount: pendingApprovalRequests.length,
+      pendingApprovalsCount: 0,
       atRiskOrDelayedProjectsCount: atRiskCount + offTrackCount,
       stalledProjectsCount,
       actionRequiredCount:
         atRiskCount +
         offTrackCount +
         taskDistribution.overdue +
-        pendingApprovalRequests.length +
         criticalHighIssuesTotal,
       openIssuesCount: openIssuesTotal,
       criticalHighIssuesCount: criticalHighIssuesTotal,

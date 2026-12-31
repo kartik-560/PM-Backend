@@ -60,20 +60,6 @@ router.post('/projects/:projectId/phases', requireAuth, async (req: AuthRequest,
       },
     });
 
-    // If created post-baseline, record ChangeLogEntry
-    if (project.baselineId) {
-      await prisma.changeLogEntry.create({
-        data: {
-          projectId,
-          entityType: 'PHASE',
-          entityId: phase.id,
-          action: 'CREATE_POST_BASELINE',
-          details: `Phase "${phase.name}" created after baseline was established.`,
-          changedBy: user.name,
-        },
-      });
-    }
-
     res.status(201).json(phase);
   } catch (error: any) {
     console.error('Failed to create phase:', error);
