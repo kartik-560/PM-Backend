@@ -220,7 +220,7 @@ export async function markAllUndeliveredForUser(userId: string, companyId?: numb
       }),
     ]);
 
-    const stateMap = new Map(existingStates.map((rs) => [rs.conversationId || rs.projectId, rs]));
+    const stateMap = new Map(existingStates.map((rs) => [rs.conversationId, rs]));
     const latestMap = new Map<string, Date>();
     for (const row of latestByConv) {
       if (row.conversationId && row._max.sentAt) {
@@ -232,7 +232,7 @@ export async function markAllUndeliveredForUser(userId: string, companyId?: numb
     const convsToUpdate = conversations.filter((conv) => {
       const latestSentAt = latestMap.get(conv.id);
       if (!latestSentAt) return false;
-      const rs = stateMap.get(conv.id) || stateMap.get(conv.projectId);
+      const rs = stateMap.get(conv.id);
       const effectiveDelivered =
         rs?.lastDeliveredAt ??
         (rs?.lastReadAt && rs.lastReadAt.getTime() > 0 ? rs.lastReadAt : new Date(0));
@@ -263,39 +263,35 @@ export async function markAllUndeliveredForUser(userId: string, companyId?: numb
   }
 }
 
+function buildConversationScopeKey(type: 'GROUP' | 'DIRECT', user1Id?: string, user2Id?: string): string {
+  if (type === 'GROUP') return 'GROUP';
+  const [minId, maxId] = [user1Id || '', user2Id || ''].sort();
+  return `DIRECT:${minId}:${maxId}`;
+}
+
 // Helper to get or create default group conversation for a project
 async function getOrCreateGroupConversation(projectId: string) {
-  let group = await prisma.chatConversation.findFirst({
-    where: { projectId, type: 'GROUP' },
+  const scopeKey = buildConversationScopeKey('GROUP');
+  return prisma.chatConversation.upsert({
+    where: { projectId_scopeKey: { projectId, scopeKey } },
+    create: { projectId, type: 'GROUP', scopeKey },
+    update: {},
   });
-  if (!group) {
-    group = await prisma.chatConversation.create({
-      data: { projectId, type: 'GROUP' },
-    });
-  }
-  return group;
 }
 
 // Helper to get or create direct conversation between two project members
 async function getOrCreateDirectConversation(projectId: string, userAId: string, userBId: string) {
   const [user1Id, user2Id] = [userAId, userBId].sort();
-  let conversation = await prisma.chatConversation.findFirst({
-    where: { projectId, type: 'DIRECT', user1Id, user2Id },
+  const scopeKey = buildConversationScopeKey('DIRECT', user1Id, user2Id);
+  return prisma.chatConversation.upsert({
+    where: { projectId_scopeKey: { projectId, scopeKey } },
+    create: { projectId, type: 'DIRECT', scopeKey, user1Id, user2Id },
+    update: {},
     include: {
       user1: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
       user2: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
     },
   });
-  if (!conversation) {
-    conversation = await prisma.chatConversation.create({
-      data: { projectId, type: 'DIRECT', user1Id, user2Id },
-      include: {
-        user1: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
-        user2: { select: { id: true, name: true, role: true, avatarUrl: true, department: true } },
-      },
-    });
-  }
-  return conversation;
 }
 
 // GET /api/projects/:id/chat/conversations — Get project group chat & direct conversations list
@@ -324,21 +320,18 @@ router.get('/projects/:id/chat/conversations', requireAuth, async (req: AuthRequ
     const myReadStateMap = new Map(
       allProjectReadStates
         .filter((rs) => rs.userId === user.id)
-        .map((rs) => [rs.conversationId || group.id, rs.lastReadAt])
+        .map((rs) => [rs.conversationId, rs.lastReadAt])
     );
     const groupMemberIds = members.map((m) => m.id);
     const groupReadStates = allProjectReadStates.filter(
-      (rs) => rs.conversationId === group.id || rs.conversationId === null
+      (rs) => rs.conversationId === group.id
     );
 
     const groupLastRead = myReadStateMap.get(group.id) || new Date(0);
     const [groupUnreadCount, groupLastMessageRaw] = await Promise.all([
       prisma.chatMessage.count({
         where: {
-          OR: [
-            { conversationId: group.id },
-            { projectId, conversationId: null },
-          ],
+          conversationId: group.id,
           authorId: { not: user.id },
           sentAt: { gt: groupLastRead },
           NOT: { deletedForUserIds: { has: user.id } },
@@ -346,10 +339,7 @@ router.get('/projects/:id/chat/conversations', requireAuth, async (req: AuthRequ
       }),
       prisma.chatMessage.findFirst({
         where: {
-          OR: [
-            { conversationId: group.id },
-            { projectId, conversationId: null },
-          ],
+          conversationId: group.id,
           NOT: { deletedForUserIds: { has: user.id } },
         },
         orderBy: { sentAt: 'desc' },
@@ -484,10 +474,7 @@ router.get('/projects/:id/chat/conversations/:conversationId/messages', requireA
 
     const messages = await prisma.chatMessage.findMany({
       where: {
-        OR: [
-          { conversationId },
-          conversation.type === 'GROUP' ? { projectId, conversationId: null } : { conversationId },
-        ],
+        conversationId,
         NOT: { deletedForUserIds: { has: user.id } },
       },
       orderBy: { sentAt: 'asc' },
@@ -520,10 +507,7 @@ router.get('/projects/:id/chat/conversations/:conversationId/messages', requireA
     const convReadStates = await prisma.chatReadState.findMany({
       where: {
         projectId,
-        OR: [
-          { conversationId },
-          conversation.type === 'GROUP' ? { conversationId: null } : { conversationId },
-        ],
+        conversationId,
       },
     });
     const participantIds =
@@ -854,10 +838,7 @@ router.get('/projects/:id/chat', requireAuth, async (req: AuthRequest, res: Resp
 
     const messages = await prisma.chatMessage.findMany({
       where: {
-        OR: [
-          { conversationId: conversation.id },
-          conversation.type === 'GROUP' ? { projectId, conversationId: null } : { conversationId: conversation.id },
-        ],
+        conversationId: conversation.id,
         NOT: { deletedForUserIds: { has: user.id } },
       },
       orderBy: { sentAt: 'asc' },
@@ -1067,7 +1048,7 @@ router.get('/chat/unread-counts', requireAuth, async (req: AuthRequest, res: Res
     const readStates = await prisma.chatReadState.findMany({
       where: { userId: user.id },
     });
-    const readStateMap = new Map(readStates.map((rs) => [rs.conversationId || rs.projectId, rs.lastReadAt]));
+    const readStateMap = new Map(readStates.map((rs) => [rs.conversationId, rs.lastReadAt]));
 
     const conversations = await prisma.chatConversation.findMany({
       where: {
@@ -1085,7 +1066,7 @@ router.get('/chat/unread-counts', requireAuth, async (req: AuthRequest, res: Res
     const unreadByConversation: Record<string, number> = {};
 
     for (const conv of conversations) {
-      const lastRead = readStateMap.get(conv.id) || readStateMap.get(conv.projectId) || new Date(0);
+      const lastRead = readStateMap.get(conv.id) || new Date(0);
       const count = await prisma.chatMessage.count({
         where: {
           conversationId: conv.id,
@@ -1153,12 +1134,7 @@ async function handleDeleteChatMessage(req: AuthRequest, res: Response) {
     const fetchLatestVisible = async (forUserId?: string) => {
       const latest = await prisma.chatMessage.findFirst({
         where: {
-          OR: [
-            { conversationId: conversation.id },
-            conversation.type === 'GROUP'
-              ? { projectId: message.projectId, conversationId: null }
-              : { conversationId: conversation.id },
-          ],
+          conversationId: conversation.id,
           ...(forUserId ? { NOT: { deletedForUserIds: { has: forUserId } } } : {}),
         },
         orderBy: { sentAt: 'desc' },

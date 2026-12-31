@@ -43,7 +43,10 @@ import employeeCornerRouter from './server/routes/employeeCorner.js';
 import attendanceRouter from './server/routes/attendance.js';
 import payslipsRouter from './server/routes/payslips.js';
 import superAdminRouter from './server/routes/superAdmin.js';
+import companyRemindersRouter from './server/routes/companyReminders.js';
+import selfNotesRouter from './server/routes/selfNotes.js';
 import { processDueReminders } from './server/services/reminderService.js';
+import { processDueCompanyReminders } from './server/services/companyReminderService.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -168,8 +171,20 @@ app.post('/api/internal/process-reminders', async (req, res) => {
   }
 
   try {
-    const result = await processDueReminders();
-    return res.json(result);
+    const [personalResult, companyResult] = await Promise.all([
+      processDueReminders().catch((err) => {
+        console.error('[Internal] processDueReminders failed:', err);
+        return { processed: 0, emailsSent: 0 };
+      }),
+      processDueCompanyReminders().catch((err) => {
+        console.error('[Internal] processDueCompanyReminders failed:', err);
+        return { processed: 0, sent: 0, skippedLate: 0, failed: 0 };
+      }),
+    ]);
+    return res.json({
+      ...personalResult,
+      companyReminders: companyResult,
+    });
   } catch (error) {
     console.error('[Internal] process-reminders failed:', error);
     return res.status(500).json({ error: 'Failed to process reminders' });
@@ -191,6 +206,8 @@ app.use('/api/risks', requireTenantContext, risksRouter);
 app.use('/api/alerts', requireTenantContext, alertsRouter);
 app.use('/api/workload', requireTenantContext, workloadRouter);
 app.use('/api/calendar', requireTenantContext, calendarRouter);
+app.use('/api/company-reminders', requireTenantContext, companyRemindersRouter);
+app.use('/api/self-notes', requireTenantContext, selfNotesRouter);
 app.use('/api/users', requireTenantContext, usersRouter);
 app.use('/api/roles', requireTenantContext, rolesRouter);
 app.use('/api/permissions', requireTenantContext, permissionsRouter);
@@ -250,6 +267,7 @@ if (!process.env.VERCEL && process.env.NODE_ENV !== 'test') {
     if (process.env.ENABLE_REMINDER_POLLER !== 'false') {
       reminderPoller = setInterval(() => {
         processDueReminders().catch(console.error);
+        processDueCompanyReminders().catch(console.error);
       }, 30_000);
     }
   });

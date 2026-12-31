@@ -15,7 +15,8 @@ export type NotificationType =
   | 'issue_assignment'
   | 'project_ownership_transfer'
   | 'high_risk'
-  | 'budget_warning';
+  | 'budget_warning'
+  | 'company_reminder';
 
 export interface CreateNotificationParams {
   companyId?: number;
@@ -38,6 +39,7 @@ const PUSH_NOTIFICATION_TYPES = new Set([
   'critical_issue',
   'issue_assignment',
   'project_ownership_transfer',
+  'company_reminder',
 ]);
 
 export async function createNotification(params: CreateNotificationParams) {

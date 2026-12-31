@@ -38,7 +38,8 @@ model Company {
   issueActivityLogs IssueActivityLog[]
   callLogs          CallLog[]
   callParticipants  CallParticipant[]
-
+  companyReminders CompanyReminder[]
+  selfNotes SelfNote[]
   @@index([status])
 }
 
@@ -100,7 +101,9 @@ model User {
   callsInitiated            CallLog[]           @relation("CallInitiator")
   callParticipations        CallParticipant[]   @relation("CallParticipants")
   callInvitesSent           CallParticipant[]   @relation("CallInviter")
-
+  createdCompanyReminders CompanyReminder[]   @relation("CompanyReminderCreator")
+  selfNotes SelfNote[]
+  
   @@unique([companyId, phone])
   @@unique([companyId, employeeId])
   @@index([companyId])
@@ -438,9 +441,6 @@ model ChangeLogEntry {
   fromValue  String?
   toValue    String?
   actorId    String?
-  at         DateTime @default(now())
-  sourceType String?
-  sourceId   String?
   entityType String?
   entityId   String?
   action     String?
@@ -449,9 +449,8 @@ model ChangeLogEntry {
   createdAt  DateTime @default(now())
   project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
-  @@index([projectId])
+  @@index([projectId, createdAt(sort: Desc)])
   @@index([actorId])
-  @@index([at])
 }
 
 model StatusOverrideLog {
@@ -473,6 +472,7 @@ model ChatConversation {
   id         String          @id @default(cuid())
   projectId  String
   type       String          @default("GROUP") // "GROUP" | "DIRECT"
+  scopeKey   String
   user1Id    String?
   user2Id    String?
   createdAt  DateTime        @default(now())
@@ -483,23 +483,23 @@ model ChatConversation {
   messages   ChatMessage[]
   readStates ChatReadState[]
 
-  @@unique([projectId, type, user1Id, user2Id])
+  @@unique([projectId, scopeKey])
   @@index([user1Id])
   @@index([user2Id])
 }
 
 model ChatMessage {
-  id                String            @id @default(cuid())
+  id                String           @id @default(cuid())
   projectId         String
-  conversationId    String?
+  conversationId    String
   authorId          String
   body              String
-  mentions          String            @default("[]")
-  deletedForUserIds String[]          @default([])
-  sentAt            DateTime          @default(now())
-  author         User              @relation("ChatAuthor", fields: [authorId], references: [id], onDelete: Cascade)
-  project        Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  conversation   ChatConversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  mentions          String           @default("[]")
+  deletedForUserIds String[]         @default([])
+  sentAt            DateTime         @default(now())
+  author       User             @relation("ChatAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  project      Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@index([projectId, sentAt])
   @@index([conversationId, sentAt])
@@ -507,15 +507,15 @@ model ChatMessage {
 }
 
 model ChatReadState {
-  id              String            @id @default(cuid())
+  id              String           @id @default(cuid())
   projectId       String
-  conversationId  String?
+  conversationId  String
   userId          String
   lastDeliveredAt DateTime?
-  lastReadAt      DateTime          @default(now())
-  project        Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  conversation   ChatConversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  lastReadAt      DateTime         @default(now())
+  project      Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user         User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@unique([projectId, userId, conversationId])
   @@index([userId])
@@ -716,4 +716,48 @@ model CallParticipant {
   @@unique([callId, userId])
   @@index([companyId, userId, deletedAt, invitedAt(sort: Desc)])
   @@index([userId])
+}
+
+
+model CompanyReminder {
+  id            String    @id @default(cuid())
+  companyId     Int
+  createdById   String?
+  title         String
+  message       String
+  scheduleType  String    @default("WEEKLY")      // "DAILY" | "WEEKLY"
+  timeOfDay     String                            // 24h "HH:mm", e.g. "09:00"
+  daysOfWeek    String    @default("1,2,3,4,5,6") // "0"(Sun).."6"(Sat)
+  timezone      String    @default("Asia/Kolkata")
+  targetScope   String    @default("ALL")         // "ALL" | "ROLES"
+  targetRoleIds String[]  @default([])
+  isActive      Boolean   @default(true)
+  nextRunAt     DateTime?
+  lastRunAt     DateTime?
+  lastRunKey    String?                           // "YYYY-MM-DDTHH:mm" in reminder timezone
+  lastRunStatus String?                           // "SENT" | "SKIPPED_LATE" | "FAILED"
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdBy User?   @relation("CompanyReminderCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([isActive, nextRunAt])
+  @@index([companyId, isActive])
+}
+
+model SelfNote {
+  id        String   @id @default(cuid())
+  companyId Int
+  userId    String
+  title     String   @default("")
+  content   String   @default("")
+  isPinned  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, userId, isPinned(sort: Desc), updatedAt(sort: Desc)])
 }

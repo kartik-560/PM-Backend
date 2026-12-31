@@ -88,7 +88,57 @@ export const CANONICAL_PERMISSIONS = [
     description:
       "Allows pre-registering and bulk-importing new users at your own role rank (add-only; cannot edit, delete, change roles, or modify permissions of same-rank users).",
   },
+  {
+    key: "manage_company_reminders",
+    name: "Manage Company Reminders",
+    description:
+      "Allows creating, editing, pausing, and testing scheduled broadcast reminders for company members.",
+  },
 ] as const;
+
+export function canManageCompanyReminders(
+  user: {
+    isSuperAdmin?: boolean | null;
+    bypassPermissions?: boolean | null;
+    roleRank?: number | null;
+    rank?: number | null;
+    permissions?: string[] | null;
+    roleDefinition?: {
+      rank?: number | null;
+      isSuperAdmin?: boolean | null;
+      bypassPermissions?: boolean | null;
+    } | null;
+  } | null | undefined,
+  resolvedPermissions?: Record<string, boolean> | null,
+): boolean {
+  if (!user) return false;
+  if (
+    Boolean(
+      user.isSuperAdmin ||
+        user.bypassPermissions ||
+        user.roleDefinition?.isSuperAdmin ||
+        user.roleDefinition?.bypassPermissions,
+    )
+  ) {
+    return true;
+  }
+  const rank =
+    typeof user.roleRank === "number"
+      ? user.roleRank
+      : typeof user.rank === "number"
+        ? user.rank
+        : typeof user.roleDefinition?.rank === "number"
+          ? user.roleDefinition.rank
+          : 99;
+  if (rank <= 2) return true;
+  if (resolvedPermissions && typeof resolvedPermissions.manage_company_reminders === "boolean") {
+    return resolvedPermissions.manage_company_reminders;
+  }
+  return Boolean(
+    Array.isArray(user.permissions) &&
+      user.permissions.includes("manage_company_reminders"),
+  );
+}
 
 export function resolveCanAssignGeneralTasks(
   user: {
@@ -353,6 +403,14 @@ export async function getUserPermissionKeys(userId: string): Promise<string[]> {
     keys.push("add_same_rank_user");
   }
 
+  if (
+    validKeySet.has("manage_company_reminders") &&
+    map.manage_company_reminders === undefined &&
+    canManageCompanyReminders(userRow, map)
+  ) {
+    keys.push("manage_company_reminders");
+  }
+
   return keys;
 }
 
@@ -407,6 +465,9 @@ export async function canDelegatePermissionKey(
   }
   if (key === "assign_general_tasks") {
     return resolveCanAssignGeneralTasks(actor);
+  }
+  if (key === "manage_company_reminders") {
+    return canManageCompanyReminders(actor);
   }
   return hasPermission(actor, key);
 }
@@ -515,7 +576,9 @@ export async function getTargetUserPermissions(
             ? typeof map.add_same_rank_user === "boolean"
               ? map.add_same_rank_user
               : targetRank <= 1
-            : Boolean(map[config.key]);
+            : config.key === "manage_company_reminders"
+              ? canManageCompanyReminders(targetUser, map)
+              : Boolean(map[config.key]);
       const actorHasKey = await canDelegatePermissionKey(actor, config.key);
       const canToggle =
         !targetBypass && actor.id !== targetUserId && actorHasKey;

@@ -1714,8 +1714,6 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
           fromValue: `Planned: ${task.plannedHours} hrs`,
           toValue: 'Deleted',
           actorId: user.id,
-          sourceType: 'TASK',
-          sourceId: task.id,
           entityType: 'TASK',
           entityId: task.id,
           action: 'DELETE_TASK',

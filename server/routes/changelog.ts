@@ -29,14 +29,46 @@ router.get('/:id/changelog', requireAuth, async (req: AuthRequest, res: Response
 
     const logs = await prisma.changeLogEntry.findMany({
       where: { projectId },
-      orderBy: { at: 'desc' },
+      orderBy: { createdAt: 'desc' },
     });
 
     // Also include status override logs for comprehensive timeline audit
     const statusLogs = await prisma.statusOverrideLog.findMany({
       where: { projectId },
       orderBy: { createdAt: 'desc' },
-      include: { user: { select: { id: true, name: true } } },
+      include: { user: { select: { id: true, name: true, role: true, avatarUrl: true } } },
+    });
+
+    // Hydrate actor identities from User table so raw CUIDs are never shown as primary names
+    const actorIds = Array.from(
+      new Set(
+        logs
+          .map((l) => l.actorId)
+          .filter((id): id is string => Boolean(id && id.trim().length > 0))
+      )
+    );
+    const actors =
+      actorIds.length > 0
+        ? await prisma.user.findMany({
+            where: { id: { in: actorIds }, companyId: req.tenantId! },
+            select: { id: true, name: true, role: true, avatarUrl: true },
+          })
+        : [];
+    const actorMap = new Map(actors.map((u) => [u.id, u]));
+
+    const hydratedLogs = logs.map((l) => {
+      const actor = l.actorId ? actorMap.get(l.actorId) : undefined;
+      const fallbackName = l.changedBy && l.changedBy !== l.actorId ? l.changedBy : null;
+      const actorName =
+        actor?.name ||
+        fallbackName ||
+        (l.actorId ? `Unknown User (ID: ${l.actorId.slice(0, 8)}…)` : 'System');
+      return {
+        ...l,
+        actorName,
+        actorRole: actor?.role || null,
+        actorAvatarUrl: actor?.avatarUrl || null,
+      };
     });
 
     const mappedStatusLogs = statusLogs.map((s) => ({
@@ -45,17 +77,20 @@ router.get('/:id/changelog', requireAuth, async (req: AuthRequest, res: Response
       what: 'Status Override',
       fromValue: s.fromStatus,
       toValue: s.toStatus,
-      actorId: s.user?.name || s.overriddenBy,
-      at: s.createdAt,
-      sourceType: 'STATUS',
-      sourceId: s.id,
+      actorId: s.overriddenBy,
+      actorName: s.user?.name || `Unknown User (ID: ${s.overriddenBy.slice(0, 8)}…)`,
+      actorRole: s.user?.role || null,
+      actorAvatarUrl: s.user?.avatarUrl || null,
+      entityType: 'STATUS_OVERRIDE',
+      entityId: s.projectId,
       action: 'STATUS_OVERRIDE',
       details: s.reason,
-      changedBy: s.user?.name || s.overriddenBy,
+      changedBy: s.user?.name || null,
+      createdAt: s.createdAt,
     }));
 
-    const unifiedLogs = [...logs, ...mappedStatusLogs].sort(
-      (a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()
+    const unifiedLogs = [...hydratedLogs, ...mappedStatusLogs].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
 
     res.json(unifiedLogs);
